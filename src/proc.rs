@@ -139,13 +139,23 @@ fn ptrace_regs(pid: i32) -> nix::Result<Regs> {
     let pid = nix::unistd::Pid::from_raw(pid);
     ptrace::attach(pid)?;
     let _ = waitpid(pid, None);
-    let regs = ptrace::getregs(pid);
+    let regs = getregset(pid);
     ptrace::detach(pid, None)?;
     let regs = regs?;
     #[cfg(target_arch = "x86_64")]
     return Ok(Regs { sp: regs.rsp, pc: regs.rip });
     #[cfg(target_arch = "aarch64")]
     return Ok(Regs { sp: regs.sp, pc: regs.pc });
+}
+
+/// PTRACE_GETREGSET(NT_PRSTATUS). nix's `getregs` is missing on aarch64-musl, and this call works on every target.
+fn getregset(pid: nix::unistd::Pid) -> nix::Result<libc::user_regs_struct> {
+    const NT_PRSTATUS: libc::c_ulong = 1;
+    // SAFETY: the kernel writes at most `iov_len` bytes into `regs`, which is a plain struct of integers.
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec { iov_base: &mut regs as *mut _ as *mut libc::c_void, iov_len: std::mem::size_of_val(&regs) };
+    let res = unsafe { libc::ptrace(libc::PTRACE_GETREGSET, pid.as_raw(), NT_PRSTATUS, &mut iov as *mut libc::iovec) };
+    nix::errno::Errno::result(res).map(|_| regs)
 }
 
 /// /proc/<pid>/syscall is "nr args... sp pc", or "running" when the process is not in a syscall.

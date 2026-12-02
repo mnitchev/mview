@@ -1,0 +1,64 @@
+# Pushing a tag like v0.1.0 builds static Linux binaries and publishes a GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { arch: arm64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $version"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # musl-gcc builds capstone's C code for the static target.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - run: cargo test --locked
+
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CC: musl-gcc
+
+      - name: Package
+        run: |
+          bin=mview-$GITHUB_REF_NAME-linux-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/mview "$bin"
+          file "$bin"
+          file "$bin" | grep -q 'static' || { echo "not a static binary"; exit 1; }
+          ./"$bin" --version
+          sha256sum "$bin" > "$bin.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mview-${{ matrix.arch }}
+          path: mview-*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "mview $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

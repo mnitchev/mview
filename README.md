@@ -16,7 +16,15 @@ maps are available and how they are read see
 
 ## Installation and running
 
-mview runs on Linux only. Install it with [Rust](https://rustup.rs):
+mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
+
+```shell
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.1.0/mview-v0.1.0-linux-amd64
+chmod +x mview-v0.1.0-linux-amd64
+sudo mv mview-v0.1.0-linux-amd64 /usr/local/bin/mview
+```
+
+Or build it with [Rust](https://rustup.rs):
 
 ```shell
 cargo install --path .
@@ -25,8 +33,10 @@ cargo install --path .
 To run it:
 
 ```shell
-sudo ~/.cargo/bin/mview -p <pid> [options]
+sudo mview -p <pid> [options]
 ```
+
+If you installed it with cargo, run `sudo ~/.cargo/bin/mview`, because `sudo` does not search `~/.cargo/bin`.
 
 **_NOTE:_** You need root privileges to view the memory of another process.
 
