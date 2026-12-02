@@ -1,0 +1,695 @@
+#[cfg(not(target_os = "linux"))]
+compile_error!("mview reads /proc and only runs on Linux");
+
+mod asm;
+mod proc;
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::time::{Duration, Instant};
+
+use asm::{Disasm, Kind};
+use clap::Parser;
+use proc::{Region, Section};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListState, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+/// How long a changed byte stays highlighted.
+const FLASH: Duration = Duration::from_secs(1);
+/// How often the memory maps and stack pointer are re-read.
+const REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Parser)]
+#[command(version, about = "Linux process memory visualizer")]
+struct Args {
+    /// PID of the process to inspect
+    #[arg(short, long)]
+    pid: i32,
+    /// Address to start at (hex). Defaults to the current stack pointer
+    #[arg(short, long, value_parser = parse_hex)]
+    start_address: Option<u64>,
+    /// Read the stack pointer from /proc/<pid>/syscall instead of using ptrace
+    #[arg(short, long)]
+    no_ptrace: bool,
+    /// Bytes per row
+    #[arg(short, long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=64))]
+    width: u16,
+    /// Hide the ASCII column
+    #[arg(short = 'b', long)]
+    print_bytes: bool,
+}
+
+/// How a byte shows in the ASCII column.
+fn ascii(b: Option<u8>) -> char {
+    match b {
+        None => ' ',
+        Some(c @ 0x20..=0x7e) => c as char,
+        Some(_) => '.',
+    }
+}
+
+/// The searchable text of an instruction, exactly as the asm view prints it.
+fn insn_text(i: &asm::Insn) -> String {
+    format!("{:<8} {}", i.mnemonic, i.operands)
+}
+
+/// Search highlight, same as vim's: black on yellow.
+const SEARCH_HIT: Style = Style::new().fg(ratatui::style::Color::Black).bg(ratatui::style::Color::LightYellow);
+
+/// Fuzzy match, case-insensitive. The query splits into terms at spaces and punctuation, and the text into
+/// tokens the same way. Each term must match as a subsequence inside one token, and the terms in order.
+/// So `ldr sp` matches `ldr w1, [sp, #0x1c]`, while `svc` does not match `sqshlu v18.2d, #0x2c`.
+/// Returns the matched char positions.
+fn fuzzy(query: &str, text: &str) -> Option<Vec<usize>> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let text: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut hits = Vec::new();
+    let mut pos = 0;
+    for term in query.to_lowercase().split(|c: char| !word(c)).filter(|t| !t.is_empty()) {
+        loop {
+            while pos < text.len() && !word(text[pos]) {
+                pos += 1;
+            }
+            if pos == text.len() {
+                return None;
+            }
+            let end = (pos..text.len()).find(|&i| !word(text[i])).unwrap_or(text.len());
+            let mut want = term.chars().peekable();
+            let found: Vec<usize> = (pos..end).filter(|&i| want.next_if_eq(&text[i]).is_some()).collect();
+            pos = end;
+            if want.peek().is_none() {
+                hits.extend(found);
+                break;
+            }
+        }
+    }
+    Some(hits)
+}
+
+#[cfg(test)]
+#[test]
+fn fuzzy_matches_terms_within_tokens() {
+    assert_eq!(fuzzy("ldr sp", "ldr      w1, [sp, #0x1c]"), Some(vec![0, 1, 2, 14, 15]));
+    assert_eq!(fuzzy("LDR x0", "ldr x0, [x1]"), Some(vec![0, 1, 2, 4, 5]));
+    assert_eq!(fuzzy("fff", "mov w0, #0x7fffffff"), Some(vec![12, 13, 14]));
+    assert_eq!(fuzzy("b.ne", "b.ne #0x794"), Some(vec![0, 2, 3]));
+    assert_eq!(fuzzy("sec fun", "Second function"), Some(vec![0, 1, 2, 7, 8, 9]));
+    assert_eq!(fuzzy("ldrsp", "ldr      w1, [sp, #0x1c]"), None); // spans two tokens
+    assert_eq!(fuzzy("svc", "sqshlu   v18.2d, v19.2d, #0x2c"), None);
+    assert_eq!(fuzzy("sp ldr", "ldr w1, [sp]"), None); // terms must be in order
+    assert_eq!(fuzzy("", "anything"), Some(vec![]));
+}
+
+fn parse_hex(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).map_err(|_| format!("invalid hex address: {s}"))
+}
+
+/// A sidebar entry: a region, or an executable section inside one.
+struct Place {
+    start: u64,
+    end: u64,
+    region: usize,
+    section: Option<String>,
+}
+
+struct App {
+    args: Args,
+    mem: File,
+    regions: Vec<Region>,
+    /// Section tables of mapped files, keyed by path. Loaded once per path.
+    elf: HashMap<String, Vec<Section>>,
+    sp: Option<u64>,
+    pc: Option<u64>,
+    /// True while we hold the target stopped with SIGSTOP.
+    paused: bool,
+    /// Show disassembly instead of hex.
+    asm_view: bool,
+    dis: Disasm,
+    /// Address of the top-left byte (hex view) or first instruction (asm view).
+    addr: u64,
+    /// Visible rows, updated on every draw.
+    rows: usize,
+    prev: (u64, Vec<Option<u8>>),
+    changed: HashMap<u64, Instant>,
+    refreshed: Instant,
+    /// Some while a prompt is open: `:` (jump) or `/` (search), with the text typed so far.
+    prompt: Option<(char, String)>,
+    /// Active search query. Empty means no search.
+    search: String,
+    /// Keys typed so far of a multi-key command, e.g. "12" or "g" (vim's showcmd).
+    pending: String,
+    status: String,
+    list: ListState,
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("mview: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> io::Result<()> {
+    let args = Args::parse();
+    let pid = args.pid;
+    let err = |what: &str, e: io::Error| {
+        let hint = if e.kind() == io::ErrorKind::PermissionDenied { " (are you root?)" } else { "" };
+        io::Error::new(e.kind(), format!("cannot read /proc/{pid}/{what}: {e}{hint}"))
+    };
+    let mem = File::open(format!("/proc/{pid}/mem")).map_err(|e| err("mem", e))?;
+    let regions = proc::read_maps(pid).map_err(|e| err("maps", e))?;
+    let regs = proc::registers(pid, !args.no_ptrace);
+    let sp = regs.map(|r| r.sp);
+    let start = args.start_address.or(sp).or(regions.first().map(|r| r.start)).unwrap_or(0);
+
+    let mut app = App {
+        args,
+        mem,
+        regions,
+        elf: HashMap::new(),
+        sp,
+        pc: regs.map(|r| r.pc),
+        paused: false,
+        asm_view: false,
+        dis: Disasm::new(),
+        addr: 0,
+        rows: 0,
+        prev: (0, Vec::new()),
+        changed: HashMap::new(),
+        refreshed: Instant::now(),
+        prompt: None,
+        search: String::new(),
+        pending: String::new(),
+        status: String::new(),
+        list: ListState::default(),
+    };
+    app.load_elf();
+    app.goto(start);
+
+    let mut term = ratatui::init();
+    let res = app.run(&mut term);
+    ratatui::restore();
+    res
+}
+
+/// Never leave the target stopped, also when mview exits through a panic.
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.paused {
+            let _ = proc::set_paused(self.args.pid, false);
+        }
+    }
+}
+
+impl App {
+    fn run(&mut self, term: &mut DefaultTerminal) -> io::Result<()> {
+        loop {
+            if self.refreshed.elapsed() >= REFRESH {
+                self.refresh();
+            }
+            term.draw(|f| self.draw(f))?;
+            if event::poll(Duration::from_millis(100))? {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind == KeyEventKind::Press && !self.on_key(k) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        match proc::read_maps(self.args.pid) {
+            Ok(r) => self.regions = r,
+            Err(e) => self.status = format!("cannot read maps: {e}"),
+        }
+        self.load_elf();
+        // Registers cannot change while paused. Skipping them also avoids a ptrace attach on a stopped process.
+        if !self.paused {
+            let regs = proc::registers(self.args.pid, !self.args.no_ptrace);
+            self.sp = regs.map(|r| r.sp);
+            self.pc = regs.map(|r| r.pc);
+        }
+        self.refreshed = Instant::now();
+    }
+
+    fn load_elf(&mut self) {
+        for r in &self.regions {
+            if r.path.starts_with('/') && !self.elf.contains_key(&r.path) {
+                self.elf.insert(r.path.clone(), proc::read_sections(self.args.pid, &r.path));
+            }
+        }
+    }
+
+    /// Sections of the file behind `r` that `r` maps, with their address ranges.
+    fn sections<'a>(&'a self, r: &'a Region) -> impl Iterator<Item = (u64, u64, &'a Section)> {
+        self.elf.get(&r.path).into_iter().flatten().filter_map(move |s| proc::place(r, s).map(|(a, b)| (a, b, s)))
+    }
+
+    /// Every region, each followed by the executable sections mapped in it.
+    fn places(&self) -> Vec<Place> {
+        let mut out = Vec::new();
+        for (i, r) in self.regions.iter().enumerate() {
+            out.push(Place { start: r.start, end: r.end, region: i, section: None });
+            for (start, end, s) in self.sections(r).filter(|s| s.2.exec) {
+                out.push(Place { start, end, region: i, section: Some(s.name.clone()) });
+            }
+        }
+        out
+    }
+
+    /// Index of the innermost place that contains `self.addr`.
+    fn current_place(&self, places: &[Place]) -> Option<usize> {
+        places.iter().rposition(|p| p.start <= self.addr && self.addr < p.end)
+    }
+
+    fn width(&self) -> u64 {
+        self.args.width as u64
+    }
+
+    fn read(&self, addr: u64, len: usize) -> Vec<Option<u8>> {
+        proc::read_window(&self.mem, &self.regions, addr, len)
+    }
+
+    /// Hex view aligns to rows. Asm view keeps the exact address, since it must start on an instruction.
+    fn goto(&mut self, addr: u64) {
+        self.addr = if self.asm_view { addr } else { addr - addr % self.width() };
+    }
+
+    /// Moves by rows (hex view) or instructions (asm view).
+    fn scroll(&mut self, rows: i64) {
+        if !self.asm_view {
+            self.addr = self.addr.saturating_add_signed(rows * self.width() as i64);
+            return;
+        }
+        // ponytail: one decode per instruction, so huge counts are capped.
+        for _ in 0..rows.unsigned_abs().min(10_000) {
+            let next = if rows > 0 {
+                let insn = self.dis.decode(&self.read(self.addr, self.dis.max_len), self.addr, 1);
+                insn.first().map(|i| i.end())
+            } else {
+                let start = self.addr.saturating_sub(32);
+                self.dis.prev_start(&self.read(start, (self.addr - start) as usize), self.addr)
+            };
+            // Unreadable memory: move by a fixed step so the view still scrolls.
+            self.addr = next.unwrap_or(if rows > 0 { self.addr.saturating_add(16) } else { self.addr.saturating_sub(16) });
+        }
+    }
+
+    /// Returns false to quit.
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        self.status.clear();
+        if let Some((kind, text)) = self.prompt.as_mut() {
+            let kind = *kind;
+            match key.code {
+                KeyCode::Char(c) if kind == '/' || c.is_ascii_hexdigit() || c == 'x' => text.push(c),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Enter if kind == ':' => {
+                    match parse_hex(text) {
+                        Ok(a) => self.goto(a),
+                        Err(e) => self.status = e,
+                    }
+                    self.prompt = None;
+                }
+                KeyCode::Enter => self.prompt = None,
+                KeyCode::Esc => {
+                    if kind == '/' {
+                        self.search.clear();
+                    }
+                    self.prompt = None;
+                }
+                _ => {}
+            }
+            // Search updates live while typing.
+            if let Some(('/', text)) = &self.prompt {
+                self.search = text.clone();
+            }
+            return true;
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let pending = std::mem::take(&mut self.pending);
+        // Count prefix, e.g. "10j". A leading 0 is not a count, same as vim.
+        if let KeyCode::Char(c @ '0'..='9') = key.code {
+            if !ctrl && (c != '0' || !pending.is_empty()) && pending.bytes().all(|b| b.is_ascii_digit()) {
+                self.pending = pending + &c.to_string();
+                return true;
+            }
+        }
+        let n = pending.trim_end_matches('g').parse::<i64>().unwrap_or(1).clamp(1, 1 << 20);
+        let page = self.rows.max(1) as i64;
+        let places = self.places();
+        let here = self.current_place(&places).map(|i| (places[i].start, places[i].end));
+
+        match key.code {
+            KeyCode::Char('c') if ctrl => return false,
+            KeyCode::Char('d') if ctrl => self.scroll(n * (page / 2).max(1)),
+            KeyCode::Char('u') if ctrl => self.scroll(-n * (page / 2).max(1)),
+            KeyCode::Char('f') if ctrl => self.scroll(n * page),
+            KeyCode::Char('b') if ctrl => self.scroll(-n * page),
+            _ if ctrl => {}
+            KeyCode::Char('q') => return false,
+            KeyCode::Esc => self.search.clear(),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll(n),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll(-n),
+            KeyCode::PageDown => self.scroll(n * page),
+            KeyCode::Char(' ') => match proc::set_paused(self.args.pid, !self.paused) {
+                Ok(()) => self.paused = !self.paused,
+                Err(e) => self.status = format!("cannot pause: {e}"),
+            },
+            KeyCode::PageUp => self.scroll(-n * page),
+            KeyCode::Char('g') if pending.ends_with('g') => {
+                if let Some((start, _)) = here {
+                    self.goto(start);
+                }
+            }
+            KeyCode::Char('g') => self.pending = pending + "g",
+            KeyCode::Char('G') => {
+                if let Some((start, end)) = here {
+                    self.goto(end);
+                    self.scroll(-page);
+                    if self.addr < start {
+                        self.goto(start);
+                    }
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                for _ in 0..n {
+                    if let Some(p) = places.iter().rev().find(|p| p.start < self.addr) {
+                        self.goto(p.start);
+                    }
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                for _ in 0..n {
+                    if let Some(p) = places.iter().find(|p| p.start > self.addr) {
+                        self.goto(p.start);
+                    }
+                }
+            }
+            KeyCode::Char('s') => match self.sp {
+                Some(sp) => self.goto(sp),
+                None => self.status = "stack pointer unknown".into(),
+            },
+            KeyCode::Char('p') => match self.pc {
+                Some(pc) => {
+                    self.asm_view = true;
+                    self.goto(pc);
+                }
+                None => self.status = "program counter unknown".into(),
+            },
+            KeyCode::Tab => {
+                self.asm_view = !self.asm_view;
+                self.goto(self.addr);
+            }
+            KeyCode::Char(':') => self.prompt = Some((':', String::new())),
+            KeyCode::Char('/') => self.prompt = Some(('/', String::new())),
+            KeyCode::Char('n') => self.find(true),
+            KeyCode::Char('N') => self.find(false),
+            _ => {}
+        }
+        true
+    }
+
+    /// Marker and address for a row covering `addr..addr + len`: green ▶ for the PC, yellow ▶ for the SP.
+    fn row_head(&self, addr: u64, len: u64) -> [Span<'static>; 2] {
+        let has = |reg: Option<u64>| reg.is_some_and(|v| (addr..addr + len).contains(&v));
+        let (mark, style) = if has(self.pc) {
+            ("▶ ", Style::new().green().bold())
+        } else if has(self.sp) {
+            ("▶ ", Style::new().yellow().bold())
+        } else {
+            ("  ", Style::new().dark_gray())
+        };
+        [Span::styled(mark, style), Span::styled(format!("{addr:012x} "), style)]
+    }
+
+    /// Rows starting in `lo..hi`, as (start, end, text). Hex rows are aligned to the row width.
+    /// Asm rows are decoded from `lo`. The last instruction may run past `hi`.
+    fn rows_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64, String)> {
+        if self.asm_view {
+            let bytes = self.read(lo, (hi - lo) as usize + self.dis.max_len);
+            let insns = self.dis.decode(&bytes, lo, usize::MAX);
+            insns.iter().take_while(|i| i.addr < hi).map(|i| (i.addr, i.end(), insn_text(i))).collect()
+        } else {
+            let w = self.width();
+            let lo = lo - lo % w;
+            let bytes = self.read(lo, (hi - lo).div_ceil(w) as usize * w as usize);
+            let row = |n: usize, c: &[Option<u8>]| (lo + n as u64 * w, lo + (n as u64 + 1) * w, c.iter().map(|b| ascii(*b)).collect());
+            bytes.chunks(w as usize).enumerate().map(|(n, c)| row(n, c)).collect()
+        }
+    }
+
+    /// `n` / `N`: puts the next (or previous) matching row at the top of the page.
+    /// Scans readable regions (only executable ones in the asm view) and skips unmapped gaps.
+    // ponytail: scans are capped per keypress. Backward asm scans decode from the chunk start, so
+    // x86 can misread the first few instructions of each 64 KB chunk.
+    fn find(&mut self, forward: bool) {
+        if self.search.is_empty() {
+            self.status = "no search, press / first".into();
+            return;
+        }
+        let (chunk, limit) = if self.asm_view { (1 << 16, 4 << 20) } else { (self.width() << 16, 64 << 20) };
+        let mut ranges = Vec::new();
+        for r in self.regions.iter().filter(|r| r.perms.starts_with('r')) {
+            if !self.asm_view {
+                ranges.push((r.start, r.end));
+            } else if r.perms.contains('x') {
+                // Only code: the executable sections if known, so ELF headers and tables are skipped.
+                let code: Vec<(u64, u64)> = self.sections(r).filter(|s| s.2.exec).map(|(a, b, _)| (a, b)).collect();
+                if code.is_empty() { ranges.push((r.start, r.end)) } else { ranges.extend(code) }
+            }
+        }
+        if !forward {
+            ranges.reverse();
+        }
+        let here = self.addr;
+        let mut scanned = 0;
+        for (start, end) in ranges {
+            if forward {
+                let mut lo = start.max(here);
+                while lo < end && scanned < limit {
+                    let hi = (lo + chunk).min(end);
+                    let rows = self.rows_in(lo, hi);
+                    if let Some((a, _, _)) = rows.iter().find(|(a, _, t)| *a > here && fuzzy(&self.search, t).is_some()) {
+                        return self.goto(*a);
+                    }
+                    scanned += hi - lo;
+                    // Continue where the last row ended, so asm decoding stays in sync.
+                    lo = rows.last().map_or(hi, |r| r.1);
+                }
+            } else {
+                let mut hi = end.min(here);
+                while hi > start && scanned < limit {
+                    let lo = hi.saturating_sub(chunk).max(start);
+                    let rows = self.rows_in(lo, hi);
+                    if let Some((a, _, _)) = rows.iter().rev().find(|(a, _, t)| *a < here && fuzzy(&self.search, t).is_some()) {
+                        return self.goto(*a);
+                    }
+                    scanned += hi - lo;
+                    hi = lo;
+                }
+            }
+        }
+        let dir = if forward { "below" } else { "above" };
+        self.status = if scanned >= limit { format!("no match within {} MB {dir}", limit >> 20) } else { format!("no match {dir}") };
+    }
+
+    /// Positions of the search match in `text`. None when a search is active and `text` does not match.
+    fn search_hits(&self, text: &str) -> Option<Vec<usize>> {
+        if self.search.is_empty() { Some(Vec::new()) } else { fuzzy(&self.search, text) }
+    }
+
+    /// Dims rows that do not match the active search.
+    fn dim_unless(&self, matched: bool, line: Line<'static>) -> Line<'static> {
+        if matched { line } else { line.dim() }
+    }
+
+    fn byte_style(&self, addr: u64, b: Option<u8>) -> Style {
+        let s = match b {
+            None | Some(0) => Style::new().dark_gray(),
+            Some(0x20..=0x7e) => Style::new().cyan(),
+            Some(_) => Style::new(),
+        };
+        if self.pc == Some(addr) {
+            s.green().bold().underlined()
+        } else if self.sp == Some(addr) {
+            s.yellow().bold().underlined()
+        } else if self.changed.contains_key(&addr) {
+            s.white().on_red().bold()
+        } else {
+            s
+        }
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+        // Hex row: marker, address, 3 chars per byte plus a gap per 8-byte group, optional ASCII column, borders.
+        let w = self.args.width as usize;
+        let row_width = 15 + 3 * w + w.div_ceil(8) + if self.args.print_bytes { 0 } else { w + 4 } + 2;
+        let side_width = if (main.width as usize) >= 32 + row_width { 32 } else { 0 };
+        let [side, hex] = Layout::horizontal([Constraint::Length(side_width), Constraint::Fill(1)]).areas(main);
+        let places = self.places();
+        let current = self.current_place(&places);
+
+        // Region list.
+        let items: Vec<Line> = places
+            .iter()
+            .map(|p| {
+                let r = &self.regions[p.region];
+                match &p.section {
+                    Some(name) => Line::from(vec![format!("{:012x}   └ ", p.start).dark_gray(), name.clone().green()]),
+                    None => {
+                        let line = Line::from(vec![format!("{:012x} ", r.start).dark_gray(), format!("{} ", r.perms).into(), r.name().to_string().into()]);
+                        if r.perms.starts_with('r') { line } else { line.dark_gray() }
+                    }
+                }
+            })
+            .collect();
+        self.list.select(current);
+        let list = List::new(items).block(Block::bordered().title(" Regions ")).highlight_style(Style::new().reversed());
+        f.render_stateful_widget(list, side, &mut self.list);
+
+        // Hex view.
+        let region = current.map(|i| &self.regions[places[i].region]);
+        let section = region.and_then(|r| self.sections(r).find(|(a, b, _)| (*a..*b).contains(&self.addr)));
+        let section = section.map_or(String::new(), |(_, _, s)| format!("{} ", s.name));
+        let title = match region {
+            Some(r) => format!(
+                " {} {} {:x}-{:x} off {:x} dev {} inode {} ",
+                if r.path.is_empty() { "[anon]" } else { &r.path },
+                r.perms, r.start, r.end, r.offset, r.dev, r.inode
+            ),
+            None => " unmapped ".into(),
+        };
+        let mode = if self.asm_view { " asm " } else { " hex " };
+        let block = Block::bordered().title(Line::from(vec![mode.black().on_cyan(), format!(" {section}").green().bold(), title.into()]));
+        self.rows = block.inner(hex).height as usize;
+        let lines = if self.asm_view { self.asm_lines() } else { self.hex_lines() };
+        f.render_widget(Paragraph::new(lines).block(block), hex);
+
+
+        // Status bar.
+        let line = if let Some((kind, text)) = &self.prompt {
+            let help = if *kind == ':' { "  hex address, Enter / Esc" } else { "  fuzzy search on this page, Enter keeps it, Esc clears" };
+            Line::from(vec![kind.to_string().bold(), text.clone().into(), "█".into(), help.dark_gray()])
+        } else {
+            let hex = |v: Option<u64>| v.map_or("?".into(), |v| format!("{v:x}"));
+            let mut spans: Vec<Span> = vec![
+                format!(" pid {} ", self.args.pid).black().on_cyan(),
+                format!(" sp {} ", hex(self.sp)).black().on_yellow(),
+                format!(" pc {} ", hex(self.pc)).black().on_green(),
+            ];
+            if self.paused {
+                spans.push(" PAUSED ".white().on_red().bold());
+            }
+            if !self.status.is_empty() {
+                spans.push(format!(" {} ", self.status).white().on_red());
+            }
+            if !self.pending.is_empty() {
+                spans.push(format!(" {} ", self.pending).bold().reversed());
+            }
+            if !self.search.is_empty() {
+                spans.push(format!(" /{} ", self.search).black().on_light_yellow());
+            }
+            for (key, what) in [("j/k", "row"), ("^d/^u", "half page"), ("h/l", "region"), ("gg/G", "top/end"), ("s", "sp"), ("p", "pc"), ("Space", "pause"), ("Tab", "hex/asm"), (":", "jump"), ("/", "search"), ("q", "quit")] {
+                spans.push(format!("  {key}").bold());
+                spans.push(format!(" {what}").dark_gray());
+            }
+            Line::from(spans)
+        };
+        f.render_widget(Paragraph::new(line), status);
+    }
+
+    fn hex_lines(&mut self) -> Vec<Line<'static>> {
+        let w = self.args.width as usize;
+        let bytes = self.read(self.addr, self.rows * w);
+
+        let now = Instant::now();
+        let (paddr, pbytes) = std::mem::replace(&mut self.prev, (self.addr, bytes.clone()));
+        for (i, b) in bytes.iter().enumerate() {
+            let a = self.addr + i as u64;
+            let old = a.checked_sub(paddr).and_then(|o| pbytes.get(o as usize));
+            if let (Some(Some(old)), Some(b)) = (old, b) {
+                if old != b {
+                    self.changed.insert(a, now);
+                }
+            }
+        }
+        self.changed.retain(|_, t| now - *t < FLASH);
+
+        bytes
+            .chunks(w)
+            .enumerate()
+            .map(|(row, chunk)| {
+                let base = self.addr + (row * w) as u64;
+                let ascii: Vec<char> = chunk.iter().map(|b| ascii(*b)).collect();
+                let hits = self.search_hits(&ascii.iter().collect::<String>());
+                let style = |i: usize, b: Option<u8>| match &hits {
+                    Some(h) if h.contains(&i) => SEARCH_HIT,
+                    _ => self.byte_style(base + i as u64, b),
+                };
+                let mut spans = self.row_head(base, w as u64).to_vec();
+                for (i, b) in chunk.iter().enumerate() {
+                    spans.push(if i % 8 == 0 { "  ".into() } else { " ".into() });
+                    let text = b.map_or("··".into(), |b| format!("{b:02x}"));
+                    spans.push(Span::styled(text, style(i, *b)));
+                }
+                if !self.args.print_bytes {
+                    spans.push("  │".dark_gray());
+                    for (i, (c, b)) in ascii.iter().zip(chunk).enumerate() {
+                        spans.push(Span::styled(c.to_string(), style(i, *b)));
+                    }
+                    spans.push("│".dark_gray());
+                }
+                self.dim_unless(hits.is_some(), Line::from(spans))
+            })
+            .collect()
+    }
+
+    fn asm_lines(&self) -> Vec<Line<'static>> {
+        let bytes = self.read(self.addr, self.rows * self.dis.max_len);
+        let insns = self.dis.decode(&bytes, self.addr, self.rows);
+        if insns.is_empty() {
+            return vec![Line::from(format!("{:012x}  unreadable", self.addr)).dark_gray()];
+        }
+        insns
+            .iter()
+            .map(|i| {
+                let at_pc = self.pc == Some(i.addr);
+                // Show up to 8 bytes. Longer x86 instructions end with "+".
+                let mut raw: String = i.bytes.iter().take(8).map(|b| format!("{b:02x} ")).collect();
+                if i.bytes.len() > 8 {
+                    raw.push('+');
+                }
+                let mnemonic = format!("{:<8} ", i.mnemonic);
+                let mnemonic_style = match i.kind {
+                    Kind::Jump => Style::new().yellow(),
+                    Kind::Call => Style::new().magenta(),
+                    Kind::Ret => Style::new().red(),
+                    Kind::Bad => Style::new().dark_gray(),
+                    Kind::Plain => Style::new().cyan(),
+                };
+                let operands_style = if at_pc { Style::new().bold() } else { Style::new() };
+                let text = insn_text(i);
+                let hits = self.search_hits(&text);
+                let [mark, addr] = self.row_head(i.addr, i.bytes.len() as u64);
+                let mut spans = vec![mark, addr, format!(" {raw:<25} ").dark_gray()];
+                spans.extend(text.chars().enumerate().map(|(n, c)| {
+                    let hit = hits.as_ref().is_some_and(|h| h.contains(&n));
+                    let style = if hit { SEARCH_HIT } else if n < mnemonic.len() { mnemonic_style } else { operands_style };
+                    Span::styled(c.to_string(), style)
+                }));
+                self.dim_unless(hits.is_some(), Line::from(spans))
+            })
+            .collect()
+    }
+}

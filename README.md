@@ -1,14 +1,14 @@
-# memvis
+# mview
 
-Memvis is a Linux process memory visualizer. It will attempt to read all of the
+mview is a Linux process memory visualizer. It will attempt to read all of the
 memory pages of a process and print the memory data in a table format, where
 each address's data is presented in hex format. If an address' value is an
-ascii character, memvis will by default print the ascii character (this can be
+ascii character, mview will by default print the ascii character (this can be
 turned off).
 
 This tool is intended to help with performing a [Stack Buffer
 Overflow](https://en.wikipedia.org/wiki/Stack_buffer_overflow), which is why
-the stack is opened first by default when running memvis. However all the
+the stack is opened first by default when running mview. However all the
 mapped memory regions are read and can be visualized. To learn more about what
 maps are available and how they are read see
 [/proc/[pid]/maps](https://man7.org/linux/man-pages/man5/proc.5.html) and
@@ -16,51 +16,78 @@ maps are available and how they are read see
 
 ## Installation and running
 
-To install dependencies run:
+mview runs on Linux only. Install it with [Rust](https://rustup.rs):
 
 ```shell
-sudo pip install .
+cargo install --path .
 ```
 
-To run memvis do:
+To run it:
 
 ```shell
-sudo memvis [options]
+sudo ~/.cargo/bin/mview -p <pid> [options]
 ```
 
-**_NOTE:_** To view another process' memory, root privilleges will be required (hence the sudo).
+**_NOTE:_** You need root privileges to view the memory of another process.
 
 ## Usage
 
 ```
-usage: memvis [-h] [-s START_ADDRESS] -p TARGET_PID [-n] [-j WIDTH] [-i HEIGHT] [-b]
+Usage: mview [OPTIONS] --pid <PID>
 
-optional arguments:
-  -h, --help            show this help message and exit
-  -s START_ADDRESS, --start-address START_ADDRESS
-                        Address to start visualizing from. If not set the current stack pointer will be used.
-  -p TARGET_PID, --pid TARGET_PID
-                        The pid of the process.
-  -n, --no-ptrace       If set then the stack pointer will be read from /proc/[pid]/syscall file. If not set the current stack pointer will be used.
-  -j WIDTH, --width WIDTH
-                        Window width.
-  -i HEIGHT, --height HEIGHT
-                        Window height.
-  -b, --print-bytes     If set memvis will not convert bytes to readable asii characters.
-
-c
+Options:
+  -p, --pid <PID>                      PID of the process to inspect
+  -s, --start-address <START_ADDRESS>  Address to start at (hex). Defaults to the current stack pointer
+  -n, --no-ptrace                      Read the stack pointer from /proc/<pid>/syscall instead of using ptrace
+  -w, --width <WIDTH>                  Bytes per row [default: 16]
+  -b, --print-bytes                    Hide the ASCII column
+  -h, --help                           Print help
+  -V, --version                        Print version
 ```
+
+## Interface
+
+- **Regions** (left): every mapping from `/proc/[pid]/maps`. Under each code region, mview lists the executable ELF sections it maps (`.init`, `.plt`, `.text`, `.fini`). It reads them from the section table of the mapped file. The current entry is highlighted. Unreadable regions are grey. The panel hides when the terminal is too narrow.
+- **Memory** (right): address, hex bytes, ASCII. The title shows the current ELF section (if known) and the details of the current region. `··` marks unmapped or unreadable bytes.
+- The stack pointer byte has a yellow background, and its row address is yellow.
+- Bytes that change flash red for one second.
+- **Asm view** (`Tab` or `p`): disassembles memory for the host architecture (x86-64 or aarch64) with [capstone](https://www.capstone-engine.org). The instruction at the program counter is marked with `▶`. Jumps are yellow, calls magenta and returns red. In this view, scrolling moves by instructions.
+- The memory view refreshes 10 times a second. The maps and the registers (SP and PC) refresh once a second.
 
 ## Controls
 
-| Button | Function                                                                                     |
-| ------ | -------------------------------------------------------------------------------------------- |
-| Up     | Move address space up one byte (subtract one byte)                                           |
-| Down   | Move address space down one byte (add one byte)                                              |
-| Left   | Previous mapped memory region. Order is determined by `/proc/[pid]/maps`                     |
-| Right  | Next mapped memory region. Order is determined by `/proc/[pid]/maps`                         |
-| j      | Jump to address. When pressed user is prompted to enter an address and hit `Enter` when done |
-| q      | Exit memvis                                                                                  |
+The controls follow vim. Most motions take a count, for example `10j` or `3l`. A pending count or `g` shows in the status bar.
+
+| Key                       | Function                                                          |
+| ------------------------- | ----------------------------------------------------------------- |
+| `j` / `k`, Down / Up      | Scroll one row (hex) or instruction (asm) down / up              |
+| `Ctrl-d` / `Ctrl-u`       | Scroll half a page down / up                                      |
+| `Ctrl-f` / `Ctrl-b`       | Scroll one page down / up (also PgDn / PgUp)                      |
+| Space                     | Pause / resume the process (SIGSTOP / SIGCONT). mview resumes it when it exits |
+| `gg` / `G`                | Go to the start / last page of the current section or region      |
+| `h` / `l`, Left / Right   | Previous / next entry in the region list (`h` goes to the start of the current entry first) |
+| `s`                       | Go to the stack pointer                                           |
+| `p`                       | Go to the program counter in the asm view                        |
+| `Tab`                     | Switch between the hex view and the asm view                      |
+| `:`                       | Go to an address. Type it in hex, then press `Enter`              |
+| `/`, `n` / `N`            | Fuzzy search, next / previous match (see below)                   |
+| `Esc`                     | Cancel a pending count, `g`, prompt or search                     |
+| `q` / `Ctrl-c`            | Quit                                                              |
+
+### Search
+
+`/` searches the rows on screen as you type. The match is fuzzy and ignores case. The query splits into words at spaces and punctuation. Each word must match inside one word of the row, with its letters in order but not necessarily next to each other. The query words must appear in order. For example, `ldr sp` matches `ldr w1, [sp, #0x1c]` and `fff` matches `#0x7fffffff`.
+
+- In the asm view, mview searches each instruction's text.
+- In the hex view, mview searches the ASCII column. It also highlights the matching bytes in the hex column.
+
+Matched characters are black on yellow, and rows that do not match are dimmed. `Enter` keeps the search while you scroll. `Esc` clears it.
+
+`n` / `N` put the next / previous matching row at the top of the page. The search continues past the page and skips unmapped gaps. The hex view searches readable regions, up to 64 MB per keypress. The asm view searches only code: the executable ELF sections, or whole executable regions when sections are unknown. It searches up to 4 MB per keypress.
+
+## Development on macOS
+
+`./dev.sh` builds mview in a Linux container (Docker or OrbStack) and runs it against `samples/running`. To run another command in the container, pass it as arguments, for example `./dev.sh cargo test`.
 
 ## Demo
 
