@@ -19,9 +19,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.1.0/mview-v0.1.0-linux-amd64
-chmod +x mview-v0.1.0-linux-amd64
-sudo mv mview-v0.1.0-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.2.0/mview-v0.2.0-linux-amd64
+chmod +x mview-v0.2.0-linux-amd64
+sudo mv mview-v0.2.0-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):
@@ -61,7 +61,7 @@ Options:
 - **Memory** (right): address, hex bytes, ASCII. The title shows the current ELF section (if known) and the details of the current region. `··` marks unmapped or unreadable bytes.
 - The stack pointer byte has a yellow background, and its row address is yellow.
 - Bytes that change flash red for one second.
-- **Asm view** (`Tab` or `p`): disassembles memory for the host architecture (x86-64 or aarch64) with [capstone](https://www.capstone-engine.org). The instruction at the program counter is marked with `▶`. Jumps are yellow, calls magenta and returns red. In this view, scrolling moves by instructions.
+- **Asm view** (`Tab` or `p`): disassembles memory for the host architecture (x86-64 or aarch64) with [capstone](https://www.capstone-engine.org). The instruction at the program counter is marked with `▶`. Bytes that are not code show as data, like objdump does. Printable runs show as `.string "..."` and everything else as `.byte` with an ASCII preview. In mapped files, mview knows what is code from the executable ELF sections. So the ELF header, `.rodata` and the symbol tables show as data even inside an `r-xp` mapping. Elsewhere, bytes that do not decode as an instruction show as data. Jumps are yellow, calls magenta and returns red. In this view, scrolling moves by instructions.
 - The memory view refreshes 10 times a second. The maps and the registers (SP and PC) refresh once a second.
 
 ## Controls
@@ -93,7 +93,7 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 
 Matched characters are black on yellow, and rows that do not match are dimmed. `Enter` keeps the search while you scroll. `Esc` clears it.
 
-`n` / `N` put the next / previous matching row at the top of the page. The search continues past the page and skips unmapped gaps. The hex view searches readable regions, up to 64 MB per keypress. The asm view searches only code: the executable ELF sections, or whole executable regions when sections are unknown. It searches up to 4 MB per keypress.
+`n` / `N` put the next / previous matching row at the top of the page. The search continues past the page and skips unmapped gaps. The hex view searches readable regions, up to 64 MB per keypress. The asm view searches executable regions and mapped files with a known section table (so it finds strings too). It searches up to 4 MB per keypress.
 
 ## Development on macOS
 

@@ -9,7 +9,9 @@ if [ $# -eq 0 ]; then
   set -- sh -c 'cargo build -q && gcc samples/running/running.c -o /tmp/running || exit 1
 /tmp/running & target/debug/mview -p $!'
 fi
-# SYS_PTRACE lets mview read the stack pointer. Named volumes cache the registry and build output.
-exec docker run --rm $TTY --cap-add SYS_PTRACE \
+# Always the host's own architecture: an emulated container (e.g. Rosetta) returns fake registers.
+case "$(uname -m)" in arm64|aarch64) PLATFORM=linux/arm64 ;; *) PLATFORM=linux/amd64 ;; esac
+# SYS_PTRACE lets mview read the registers. Named volumes cache the registry and build output.
+exec docker run --rm $TTY --platform "$PLATFORM" --cap-add SYS_PTRACE \
   -v "$PWD":/src -v mview-cargo:/usr/local/cargo/registry -v mview-target:/src/target -w /src \
   rust:1 "$@"

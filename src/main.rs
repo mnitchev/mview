@@ -252,6 +252,31 @@ impl App {
         self.elf.get(&r.path).into_iter().flatten().filter_map(move |s| proc::place(r, s).map(|(a, b)| (a, b, s)))
     }
 
+    /// Parts of mapped ELF files outside their executable sections: headers, .rodata, symbol tables, padding.
+    /// The asm view shows these as data. Sorted. Regions without a known section table are left out.
+    fn data_ranges(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for r in &self.regions {
+            if self.elf.get(&r.path).is_none_or(|s| s.is_empty()) {
+                continue;
+            }
+            let mut code: Vec<(u64, u64)> = self.sections(r).filter(|s| s.2.exec).map(|(a, b, _)| (a, b)).collect();
+            code.sort();
+            let mut at = r.start;
+            for (a, b) in code {
+                if a > at {
+                    out.push((at, a));
+                }
+                at = at.max(b);
+            }
+            if at < r.end {
+                out.push((at, r.end));
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Every region, each followed by the executable sections mapped in it.
     fn places(&self) -> Vec<Place> {
         let mut out = Vec::new();
@@ -288,14 +313,15 @@ impl App {
             self.addr = self.addr.saturating_add_signed(rows * self.width() as i64);
             return;
         }
+        let data = self.data_ranges();
         // ponytail: one decode per instruction, so huge counts are capped.
         for _ in 0..rows.unsigned_abs().min(10_000) {
             let next = if rows > 0 {
-                let insn = self.dis.decode(&self.read(self.addr, self.dis.max_len), self.addr, 1);
+                let insn = self.dis.decode(&self.read(self.addr, self.dis.row_bytes()), self.addr, 1, &data);
                 insn.first().map(|i| i.end())
             } else {
-                let start = self.addr.saturating_sub(32);
-                self.dis.prev_start(&self.read(start, (self.addr - start) as usize), self.addr)
+                let start = self.addr.saturating_sub(64);
+                self.dis.prev_start(&self.read(start, (self.addr - start) as usize), self.addr, &data)
             };
             // Unreadable memory: move by a fixed step so the view still scrolls.
             self.addr = next.unwrap_or(if rows > 0 { self.addr.saturating_add(16) } else { self.addr.saturating_sub(16) });
@@ -436,8 +462,8 @@ impl App {
     /// Asm rows are decoded from `lo`. The last instruction may run past `hi`.
     fn rows_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64, String)> {
         if self.asm_view {
-            let bytes = self.read(lo, (hi - lo) as usize + self.dis.max_len);
-            let insns = self.dis.decode(&bytes, lo, usize::MAX);
+            let bytes = self.read(lo, (hi - lo) as usize + self.dis.row_bytes());
+            let insns = self.dis.decode(&bytes, lo, usize::MAX, &self.data_ranges());
             insns.iter().take_while(|i| i.addr < hi).map(|i| (i.addr, i.end(), insn_text(i))).collect()
         } else {
             let w = self.width();
@@ -462,10 +488,10 @@ impl App {
         for r in self.regions.iter().filter(|r| r.perms.starts_with('r')) {
             if !self.asm_view {
                 ranges.push((r.start, r.end));
-            } else if r.perms.contains('x') {
-                // Only code: the executable sections if known, so ELF headers and tables are skipped.
-                let code: Vec<(u64, u64)> = self.sections(r).filter(|s| s.2.exec).map(|(a, b, _)| (a, b)).collect();
-                if code.is_empty() { ranges.push((r.start, r.end)) } else { ranges.extend(code) }
+            } else if r.perms.contains('x') || self.elf.get(&r.path).is_some_and(|s| !s.is_empty()) {
+                // Code, plus mapped files whose data the asm view can show as strings. Anonymous data would only
+                // decode as junk instructions.
+                ranges.push((r.start, r.end));
             }
         }
         if !forward {
@@ -656,8 +682,8 @@ impl App {
     }
 
     fn asm_lines(&self) -> Vec<Line<'static>> {
-        let bytes = self.read(self.addr, self.rows * self.dis.max_len);
-        let insns = self.dis.decode(&bytes, self.addr, self.rows);
+        let bytes = self.read(self.addr, self.rows * self.dis.row_bytes());
+        let insns = self.dis.decode(&bytes, self.addr, self.rows, &self.data_ranges());
         if insns.is_empty() {
             return vec![Line::from(format!("{:012x}  unreadable", self.addr)).dark_gray()];
         }
@@ -675,10 +701,15 @@ impl App {
                     Kind::Jump => Style::new().yellow(),
                     Kind::Call => Style::new().magenta(),
                     Kind::Ret => Style::new().red(),
-                    Kind::Bad => Style::new().dark_gray(),
+                    Kind::Str | Kind::Bytes => Style::new().dark_gray(),
                     Kind::Plain => Style::new().cyan(),
                 };
-                let operands_style = if at_pc { Style::new().bold() } else { Style::new() };
+                let operands_style = match i.kind {
+                    Kind::Str => Style::new().green(),
+                    Kind::Bytes => Style::new().dark_gray(),
+                    _ if at_pc => Style::new().bold(),
+                    _ => Style::new(),
+                };
                 let text = insn_text(i);
                 let hits = self.search_hits(&text);
                 let [mark, addr] = self.row_head(i.addr, i.bytes.len() as u64);
