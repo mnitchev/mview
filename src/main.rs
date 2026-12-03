@@ -20,7 +20,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 /// How long a changed byte stays highlighted.
@@ -40,6 +40,9 @@ struct Args {
     /// Read the stack pointer from /proc/<pid>/syscall instead of using ptrace
     #[arg(short, long)]
     no_ptrace: bool,
+    /// Follow the stack pointer (hex view) or program counter (asm view): when it leaves the screen, go to it
+    #[arg(short, long)]
+    follow: bool,
     /// Bytes per row
     #[arg(short, long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=64))]
     width: u16,
@@ -93,6 +96,24 @@ fn fuzzy(query: &str, text: &str) -> Option<Vec<usize>> {
         }
     }
     Some(hits)
+}
+
+/// Like `fuzzy`, but the terms may match in any order. For the picker, where "libc text" should find
+/// ".text  libc.so.6".
+fn fuzzy_any_order(query: &str, text: &str) -> Option<Vec<usize>> {
+    let mut hits = Vec::new();
+    for term in query.split_whitespace() {
+        hits.extend(fuzzy(term, text)?);
+    }
+    Some(hits)
+}
+
+#[cfg(test)]
+#[test]
+fn fuzzy_any_order_matches_terms_anywhere() {
+    assert_eq!(fuzzy_any_order("libc tex", ".text  libc.so.6"), Some(vec![7, 8, 9, 10, 1, 2, 3]));
+    assert_eq!(fuzzy_any_order("libc zz", ".text  libc.so.6"), None);
+    assert_eq!(fuzzy_any_order("", "x"), Some(vec![]));
 }
 
 #[cfg(test)]
@@ -154,6 +175,10 @@ struct Pane {
     prev: (u64, Vec<Option<u8>>),
     /// Width set by dragging the window's right border or `Ctrl-w <` / `>`. None: automatic.
     width: Option<u16>,
+    /// Follow mode (`f`): keep the SP (hex view) or PC (asm view) on screen.
+    follow: bool,
+    /// End of the bytes shown at the last draw, so follow mode knows what is on screen.
+    shown_end: u64,
 }
 
 /// What a left-button drag is resizing.
@@ -162,6 +187,46 @@ enum Drag {
     Sidebar,
     /// The border to the right of window `i`.
     Window(usize),
+}
+
+struct Thread {
+    tid: i32,
+    name: String,
+    /// R running, S sleeping, ... as in /proc/<pid>/task/<tid>/stat. '?' when unreadable.
+    state: char,
+    /// Kernel function the thread is blocked in, if it is. Every thread blocked in a syscall has the same PC (the
+    /// libc syscall instruction), so this is what tells them apart.
+    wchan: Option<String>,
+    regs: Option<proc::Regs>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Regions,
+    Threads,
+}
+
+/// The `Ctrl-p` window: fuzzy find a region or a thread and go there.
+struct Picker {
+    tab: Tab,
+    /// The query of each tab, so switching tabs keeps what was typed.
+    queries: [String; 2],
+    list: ListState,
+    /// List area from the last draw, for mouse hits.
+    area: Rect,
+}
+
+/// What choosing a picker entry does.
+#[derive(Clone, Copy)]
+enum Pick {
+    Addr(u64),
+    Thread(i32),
+}
+
+struct Entry {
+    text: String,
+    style: Style,
+    pick: Pick,
 }
 
 /// A sidebar entry: a region, or an executable section inside one.
@@ -178,6 +243,12 @@ struct App {
     regions: Vec<Region>,
     /// Section tables of mapped files, keyed by path. Loaded once per path.
     elf: HashMap<String, Vec<Section>>,
+    /// Every thread with its registers, main thread first, from the last refresh.
+    threads: Vec<Thread>,
+    /// Some while the `Ctrl-p` window is open.
+    picker: Option<Picker>,
+    /// Thread whose registers `sp` and `pc` show.
+    tid: i32,
     sp: Option<u64>,
     pc: Option<u64>,
     /// True while we hold the target stopped with SIGSTOP.
@@ -228,20 +299,21 @@ fn run() -> io::Result<()> {
     };
     let mem = File::open(format!("/proc/{pid}/mem")).map_err(|e| err("mem", e))?;
     let regions = proc::read_maps(pid).map_err(|e| err("maps", e))?;
-    let regs = proc::registers(pid, !args.no_ptrace);
-    let sp = regs.map(|r| r.sp);
-    let start = args.start_address.or(sp).or(regions.first().map(|r| r.start)).unwrap_or(0);
+    let follow = args.follow;
 
     let mut app = App {
         args,
         mem,
         regions,
         elf: HashMap::new(),
-        sp,
-        pc: regs.map(|r| r.pc),
+        threads: Vec::new(),
+        picker: None,
+        tid: pid,
+        sp: None,
+        pc: None,
         paused: false,
         dis: Disasm::new(),
-        pane: Pane::default(),
+        pane: Pane { follow, ..Pane::default() },
         panes: vec![Pane::default()],
         focus: 0,
         pane_areas: Vec::new(),
@@ -258,6 +330,8 @@ fn run() -> io::Result<()> {
         dragging: None,
     };
     app.load_elf();
+    app.read_threads();
+    let start = app.args.start_address.or(app.sp).or(app.regions.first().map(|r| r.start)).unwrap_or(0);
     app.goto(start);
 
     let mut term = ratatui::init();
@@ -308,12 +382,273 @@ impl App {
         }
         self.load_elf();
         // Registers cannot change while paused. Skipping them also avoids a ptrace attach on a stopped process.
+        // All threads are read, so switching threads while paused still shows registers.
         if !self.paused {
-            let regs = proc::registers(self.args.pid, !self.args.no_ptrace);
-            self.sp = regs.map(|r| r.sp);
-            self.pc = regs.map(|r| r.pc);
+            self.read_threads();
+            self.follow();
         }
         self.refreshed = Instant::now();
+    }
+
+    /// The register a window follows: the PC in the asm view, the SP in hex.
+    fn followed(&self) -> Option<u64> {
+        if self.pane.asm_view { self.pc } else { self.sp }
+    }
+
+    /// Follow mode: a window whose register left the screen goes to it. Only then, so a PC looping over a few
+    /// instructions does not make the view jump every second.
+    fn follow(&mut self) {
+        for i in 0..self.panes.len() {
+            self.with_pane(i, |app| match app.followed() {
+                Some(v) if app.pane.follow && !(app.pane.addr..app.pane.shown_end).contains(&v) => app.center_on(v),
+                _ => {}
+            });
+        }
+    }
+
+    /// Puts the row (hex) or instruction (asm) at `v` in the middle of the window.
+    fn center_on(&mut self, v: u64) {
+        self.goto(v);
+        self.scroll(-(self.pane.rows as i64 / 2));
+    }
+
+    fn toggle_follow(&mut self) {
+        self.pane.follow = !self.pane.follow;
+        match self.followed() {
+            Some(v) if self.pane.follow => self.center_on(v),
+            None if self.pane.follow => self.status = "follow: register unknown".into(),
+            _ => {}
+        }
+    }
+
+    /// Reads the registers of every thread. If the selected thread exited, falls back to the main thread.
+    fn read_threads(&mut self) {
+        let (pid, use_ptrace) = (self.args.pid, !self.args.no_ptrace);
+        self.threads = proc::threads(pid)
+            .into_iter()
+            .map(|tid| {
+                let (name, state) = proc::thread_stat(pid, tid).unwrap_or_else(|| (String::new(), '?'));
+                Thread { tid, name, state, wchan: proc::thread_wchan(pid, tid), regs: proc::registers(pid, tid, use_ptrace) }
+            })
+            .collect();
+        if !self.threads.iter().any(|t| t.tid == self.tid) {
+            self.tid = pid;
+        }
+        self.use_thread();
+    }
+
+    fn thread_index(&self) -> Option<usize> {
+        self.threads.iter().position(|t| t.tid == self.tid)
+    }
+
+    /// Points `sp` and `pc` at the selected thread's registers.
+    fn use_thread(&mut self) {
+        let regs = self.thread_index().and_then(|i| self.threads[i].regs);
+        self.sp = regs.map(|r| r.sp);
+        self.pc = regs.map(|r| r.pc);
+    }
+
+    /// Selects the thread `n` places after the current one (wrapping) and goes to it.
+    fn step_thread(&mut self, n: i64) {
+        let len = self.threads.len() as i64;
+        if len == 0 {
+            return;
+        }
+        let i = self.thread_index().unwrap_or(0) as i64;
+        self.select_thread(self.threads[(i + n).rem_euclid(len) as usize].tid);
+    }
+
+    /// Makes `tid` the thread whose registers show, and centers on its PC in the asm view or its SP in hex.
+    fn select_thread(&mut self, tid: i32) {
+        self.tid = tid;
+        self.use_thread();
+        match if self.pane.asm_view { self.pc } else { self.sp } {
+            Some(a) => self.center_on(a),
+            None => self.status = format!("registers of thread {tid} unknown"),
+        }
+    }
+
+    /// Region name and section at `addr`, e.g. "libc.so.6 .text".
+    fn describe(&self, addr: u64) -> String {
+        let Some(r) = self.regions.iter().find(|r| (r.start..r.end).contains(&addr)) else {
+            return "unmapped".into();
+        };
+        match self.sections(r).find(|(a, b, _)| (*a..*b).contains(&addr)) {
+            Some((_, _, s)) => format!("{} {}", r.name(), s.name),
+            None => r.name().to_string(),
+        }
+    }
+
+    fn open_picker(&mut self) {
+        let mut p = Picker { tab: Tab::Regions, queries: Default::default(), list: ListState::default(), area: Rect::default() };
+        self.picker_home(&mut p);
+        self.picker = Some(p);
+    }
+
+    /// Every entry of a picker tab, in sidebar order for regions and /proc order for threads.
+    fn picker_entries(&self, tab: Tab) -> Vec<Entry> {
+        match tab {
+            Tab::Regions => self
+                .places()
+                .into_iter()
+                .map(|p| {
+                    let r = &self.regions[p.region];
+                    let path = if r.path.is_empty() { "[anon]" } else { &r.path };
+                    let (text, style) = match &p.section {
+                        // The region's name goes after a section, so "libc text" finds libc's .text.
+                        Some(name) => (format!("{:012x}   └ {name}  {}", p.start, r.name()), Style::new().green()),
+                        None if r.perms.starts_with('r') => (format!("{:012x} {} {path}", r.start, r.perms), Style::new()),
+                        None => (format!("{:012x} {} {path}", r.start, r.perms), Style::new().dark_gray()),
+                    };
+                    Entry { text, style, pick: Pick::Addr(p.start) }
+                })
+                .collect(),
+            Tab::Threads => self
+                .threads
+                .iter()
+                .map(|t| {
+                    let hex = |v: Option<u64>| v.map_or("?".into(), |v| format!("{v:x}"));
+                    let (sp, pc) = (t.regs.map(|r| r.sp), t.regs.map(|r| r.pc));
+                    let mark = if t.tid == self.tid { "▶" } else { " " };
+                    let main = if t.tid == self.args.pid { "main" } else { "" };
+                    let mut at = pc.map_or(String::new(), |pc| self.describe(pc));
+                    if let Some(w) = &t.wchan {
+                        at += &format!("  syscall, waiting in {w}");
+                    }
+                    let text = format!("{mark} {:<7} {} {:<15} {main:<4}  sp {:<12}  pc {:<12}  {at}", t.tid, t.state, t.name, hex(sp), hex(pc));
+                    let style = if t.tid == self.tid { Style::new().yellow().bold() } else { Style::new() };
+                    Entry { text, style, pick: Pick::Thread(t.tid) }
+                })
+                .collect(),
+        }
+    }
+
+    /// Entries of the picker's tab that match its query, with the matched char positions.
+    fn picker_matches(&self, p: &Picker) -> Vec<(Entry, Vec<usize>)> {
+        let query = &p.queries[p.tab as usize];
+        self.picker_entries(p.tab).into_iter().filter_map(|e| fuzzy_any_order(query, &e.text).map(|hits| (e, hits))).collect()
+    }
+
+    /// Selects the current region or thread when the query is empty, else the best (first) match.
+    fn picker_home(&self, p: &mut Picker) {
+        let current = match p.tab {
+            _ if !p.queries[p.tab as usize].is_empty() => 0,
+            Tab::Regions => self.current_place(&self.places()).unwrap_or(0),
+            Tab::Threads => self.thread_index().unwrap_or(0),
+        };
+        let n = self.picker_matches(p).len();
+        p.list.select((n > 0).then(|| current.min(n - 1)));
+    }
+
+    fn picker_move(&self, p: &mut Picker, delta: i64) {
+        let n = self.picker_matches(p).len() as i64;
+        let at = p.list.selected().unwrap_or(0) as i64;
+        p.list.select((n > 0).then(|| (at + delta).clamp(0, n - 1) as usize));
+    }
+
+    /// Goes to the picker entry at `i` among the matches. False if there is none.
+    fn picker_choose(&mut self, p: &Picker, i: usize) -> bool {
+        let Some((e, _)) = self.picker_matches(p).into_iter().nth(i) else {
+            return false;
+        };
+        match e.pick {
+            Pick::Addr(a) => self.goto(a),
+            Pick::Thread(t) => self.select_thread(t),
+        }
+        true
+    }
+
+    /// Keys while the picker is open. Returns false to close it.
+    fn picker_key(&mut self, p: &mut Picker, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = p.area.height.max(1) as i64;
+        let tab = p.tab as usize;
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Char('c') if ctrl => return false,
+            KeyCode::Enter => {
+                let i = p.list.selected().unwrap_or(0);
+                return !self.picker_choose(p, i);
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                p.tab = if p.tab == Tab::Regions { Tab::Threads } else { Tab::Regions };
+                p.list = ListState::default();
+                self.picker_home(p);
+            }
+            KeyCode::Down => self.picker_move(p, 1),
+            KeyCode::Up => self.picker_move(p, -1),
+            KeyCode::Char('n' | 'j') if ctrl => self.picker_move(p, 1),
+            KeyCode::Char('p' | 'k') if ctrl => self.picker_move(p, -1),
+            KeyCode::PageDown => self.picker_move(p, page),
+            KeyCode::PageUp => self.picker_move(p, -page),
+            KeyCode::Char('u') if ctrl => {
+                p.queries[tab].clear();
+                self.picker_home(p);
+            }
+            KeyCode::Backspace => {
+                p.queries[tab].pop();
+                self.picker_home(p);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.queries[tab].push(c);
+                self.picker_home(p);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Mouse while the picker is open: the wheel moves the selection, a click on an entry goes there.
+    /// Returns false to close it.
+    fn picker_mouse(&mut self, p: &mut Picker, m: MouseEvent) -> bool {
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollDown => self.picker_move(p, 3),
+            MouseEventKind::ScrollUp => self.picker_move(p, -3),
+            MouseEventKind::Down(MouseButton::Left) if p.area.contains(Position { x, y }) => {
+                return !self.picker_choose(p, p.list.offset() + (y - p.area.y) as usize);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn draw_picker(&self, f: &mut Frame, p: &mut Picker) {
+        let screen = f.area();
+        let width = (screen.width * 4 / 5).clamp(screen.width.min(40), 140);
+        let height = (screen.height * 3 / 5).clamp(screen.height.min(8), screen.height);
+        let area = Rect {
+            x: screen.x + (screen.width - width) / 2,
+            y: screen.y + (screen.height - height) / 2,
+            width,
+            height,
+        };
+        let mut tabs: Vec<Span> = vec![" ".into()];
+        for (tab, name) in [(Tab::Regions, " Regions "), (Tab::Threads, " Threads ")] {
+            tabs.push(if tab == p.tab { name.black().on_cyan().bold() } else { name.dark_gray() });
+            tabs.push(" ".into());
+        }
+        let matches = self.picker_matches(p);
+        let total = self.picker_entries(p.tab).len();
+        let block = Block::bordered()
+            .border_style(Style::new().cyan())
+            .title(Line::from(tabs))
+            .title_bottom(Line::from(" Tab switch  Enter go  Esc close ".dark_gray()))
+            .title_bottom(Line::from(format!(" {}/{total} ", matches.len())).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(Clear, area);
+        f.render_widget(block, area);
+
+        let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+        let query = p.queries[p.tab as usize].clone();
+        f.render_widget(Paragraph::new(Line::from(vec!["> ".cyan().bold(), query.into(), "█".into()])), input);
+        let items = matches.iter().map(|(e, hits)| {
+            let spans: Vec<Span> =
+                e.text.chars().enumerate().map(|(i, c)| Span::styled(c.to_string(), if hits.contains(&i) { SEARCH_HIT } else { e.style })).collect();
+            ListItem::new(Line::from(spans))
+        });
+        f.render_stateful_widget(List::new(items).highlight_style(Style::new().reversed()), list, &mut p.list);
+        p.area = list;
     }
 
     fn load_elf(&mut self) {
@@ -483,6 +818,12 @@ impl App {
 
     /// Wheel scrolls the view. A click on a sidebar entry goes there. Dragging the sidebar border resizes it.
     fn on_mouse(&mut self, m: MouseEvent) {
+        if let Some(mut p) = self.picker.take() {
+            if self.picker_mouse(&mut p, m) {
+                self.picker = Some(p);
+            }
+            return;
+        }
         let (x, y) = (m.column, m.row);
         // The column where the view's left border starts. The sidebar's right border is just before it.
         let border = self.side_area.right();
@@ -528,6 +869,12 @@ impl App {
     /// Returns false to quit.
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.status.clear();
+        if let Some(mut p) = self.picker.take() {
+            if self.picker_key(&mut p, key) {
+                self.picker = Some(p);
+            }
+            return true;
+        }
         if let Some((kind, text)) = self.prompt.as_mut() {
             let kind = *kind;
             match key.code {
@@ -579,6 +926,7 @@ impl App {
         match key.code {
             KeyCode::Char('c') if ctrl => return false,
             KeyCode::Char('w') if ctrl => self.pending = "^W".into(),
+            KeyCode::Char('p') if ctrl => self.open_picker(),
             KeyCode::Char('d') if ctrl => self.scroll(n * (page / 2).max(1)),
             KeyCode::Char('u') if ctrl => self.scroll(-n * (page / 2).max(1)),
             KeyCode::Char('f') if ctrl => self.scroll(n * page),
@@ -613,16 +961,19 @@ impl App {
             KeyCode::Left => self.step_places(&places, false, n),
             KeyCode::Right => self.step_places(&places, true, n),
             KeyCode::Char('s') => match self.sp {
-                Some(sp) => self.goto(sp),
+                Some(sp) => self.center_on(sp),
                 None => self.status = "stack pointer unknown".into(),
             },
             KeyCode::Char('p') => match self.pc {
                 Some(pc) => {
                     self.pane.asm_view = true;
-                    self.goto(pc);
+                    self.center_on(pc);
                 }
                 None => self.status = "program counter unknown".into(),
             },
+            KeyCode::Char('f') => self.toggle_follow(),
+            KeyCode::Char('t') => self.step_thread(n),
+            KeyCode::Char('T') => self.step_thread(-n),
             KeyCode::Char('<') => self.resize_side(-2 * n),
             KeyCode::Char('>') => self.resize_side(2 * n),
             KeyCode::Char('=') => self.side_width = None,
@@ -812,6 +1163,10 @@ impl App {
         }
 
         self.draw_status(f, status);
+        if let Some(mut p) = self.picker.take() {
+            self.draw_picker(f, &mut p);
+            self.picker = Some(p);
+        }
     }
 
     fn draw_pane(&mut self, f: &mut Frame, area: Rect, places: &[Place], focused: bool) {
@@ -827,7 +1182,12 @@ impl App {
             None => " unmapped ".into(),
         };
         let mode = if self.pane.asm_view { " asm " } else { " hex " };
-        let block = Block::bordered().title(Line::from(vec![mode.black().on_cyan(), format!(" {section}").green().bold(), title.into()]));
+        let mut head = vec![mode.black().on_cyan()];
+        if self.pane.follow {
+            head.push(if self.pane.asm_view { " follow pc ".black().on_green() } else { " follow sp ".black().on_yellow() });
+        }
+        head.extend([format!(" {section}").green().bold(), title.into()]);
+        let block = Block::bordered().title(Line::from(head));
         // With several windows, the focused one has a cyan border.
         let block = if focused { block.border_style(Style::new().cyan().bold()) } else { block };
         self.pane.rows = block.inner(area).height as usize;
@@ -843,9 +1203,13 @@ impl App {
             let hex = |v: Option<u64>| v.map_or("?".into(), |v| format!("{v:x}"));
             let mut spans: Vec<Span> = vec![
                 format!(" pid {} ", self.args.pid).black().on_cyan(),
-                format!(" sp {} ", hex(self.sp)).black().on_yellow(),
-                format!(" pc {} ", hex(self.pc)).black().on_green(),
             ];
+            if self.threads.len() > 1 {
+                let i = self.thread_index().map_or(0, |i| i + 1);
+                spans.push(format!(" tid {} {i}/{} ", self.tid, self.threads.len()).black().on_light_cyan());
+            }
+            spans.push(format!(" sp {} ", hex(self.sp)).black().on_yellow());
+            spans.push(format!(" pc {} ", hex(self.pc)).black().on_green());
             if self.paused {
                 spans.push(" PAUSED ".white().on_red().bold());
             }
@@ -858,7 +1222,7 @@ impl App {
             if !self.search.is_empty() {
                 spans.push(format!(" /{} ", self.search).black().on_light_yellow());
             }
-            for (key, what) in [("j/k", "row"), ("^d/^u", "half page"), ("h/l", "region"), ("gg/G", "top/end"), ("s", "sp"), ("p", "pc"), ("Space", "pause"), ("Tab", "hex/asm"), ("^w v", "split"), (":", "jump"), ("/", "search"), ("q", "quit")] {
+            for (key, what) in [("j/k", "row"), ("^d/^u", "half page"), ("h/l", "region"), ("gg/G", "top/end"), ("s", "sp"), ("p", "pc"), ("t/T", "thread"), ("f", "follow"), ("^p", "find"), ("Space", "pause"), ("Tab", "hex/asm"), ("^w v", "split"), (":", "jump"), ("/", "search"), ("q", "quit")] {
                 spans.push(format!("  {key}").bold());
                 spans.push(format!(" {what}").dark_gray());
             }
@@ -870,6 +1234,7 @@ impl App {
     fn hex_lines(&mut self) -> Vec<Line<'static>> {
         let w = self.args.width as usize;
         let bytes = self.read(self.pane.addr, self.pane.rows * w);
+        self.pane.shown_end = self.pane.addr + bytes.len() as u64;
 
         let now = Instant::now();
         let (paddr, pbytes) = std::mem::replace(&mut self.pane.prev, (self.pane.addr, bytes.clone()));
@@ -913,9 +1278,10 @@ impl App {
             .collect()
     }
 
-    fn asm_lines(&self) -> Vec<Line<'static>> {
+    fn asm_lines(&mut self) -> Vec<Line<'static>> {
         let bytes = self.read(self.pane.addr, self.pane.rows * self.dis.row_bytes());
         let insns = self.dis.decode(&bytes, self.pane.addr, self.pane.rows, &self.data_ranges());
+        self.pane.shown_end = insns.last().map_or(self.pane.addr, |i| i.end());
         if insns.is_empty() {
             return vec![Line::from(format!("{:012x}  unreadable", self.pane.addr)).dark_gray()];
         }

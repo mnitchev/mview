@@ -21,9 +21,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.4.1/mview-v0.4.1-linux-amd64
-chmod +x mview-v0.4.1-linux-amd64
-sudo mv mview-v0.4.1-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.5.0/mview-v0.5.0-linux-amd64
+chmod +x mview-v0.5.0-linux-amd64
+sudo mv mview-v0.5.0-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):
@@ -51,6 +51,7 @@ Options:
   -p, --pid <PID>                      PID of the process to inspect
   -s, --start-address <START_ADDRESS>  Address to start at (hex). Defaults to the current stack pointer
   -n, --no-ptrace                      Read the stack pointer from /proc/<pid>/syscall instead of using ptrace
+  -f, --follow                         Follow the stack pointer (hex view) or program counter (asm view): when it leaves the screen, go to it
   -w, --width <WIDTH>                  Bytes per row [default: 16]
   -b, --print-bytes                    Hide the ASCII column
   -h, --help                           Print help
@@ -65,6 +66,8 @@ Options:
 - Bytes that change flash red for one second.
 - **Asm view** (`Tab` or `p`): disassembles memory for the host architecture (x86-64 or aarch64) with [capstone](https://www.capstone-engine.org). The instruction at the program counter is marked with `▶`. Bytes that are not code show as data, like objdump does. Printable runs show as `.string "..."` and everything else as `.byte` with an ASCII preview. In mapped files, mview knows what is code from the executable ELF sections. So the ELF header, `.rodata` and the symbol tables show as data even inside an `r-xp` mapping. Elsewhere, bytes that do not decode as an instruction show as data. Jumps are yellow, calls magenta and returns red. In this view, scrolling moves by instructions.
 - The memory view refreshes 10 times a second. The maps and the registers (SP and PC) refresh once a second.
+- **Follow mode** (`f`, or `--follow` at startup): a hex window follows the SP and an asm window the PC. When the register leaves the screen, the window centers on it. While the register stays on screen the window does not move, so a tight loop does not shake it. Scrolling away while following snaps back at the next refresh (once a second). Press `f` again to browse freely. The window title shows `follow sp` or `follow pc`. Each window has its own setting, and a split copies it.
+- **Threads**: SP and PC belong to one thread, the main thread at startup. In a multithreaded process the main thread often just waits (for example in `pthread_join`), so its registers do not move. Press `t` / `T` to switch to the next / previous thread. The status bar shows the selected thread id and its position, for example `tid 4243 2/5`. If the selected thread exits, mview goes back to the main thread.
 
 ## Controls
 
@@ -78,8 +81,11 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 | Space                     | Pause / resume the process (SIGSTOP / SIGCONT). mview resumes it when it exits |
 | `gg` / `G`                | Go to the start / last page of the current section or region      |
 | `h` / `l`, Left / Right   | Previous / next entry in the region list (`h` goes to the start of the current entry first) |
-| `s`                       | Go to the stack pointer                                           |
-| `p`                       | Go to the program counter in the asm view                        |
+| `s`                       | Center the window on the stack pointer                            |
+| `p`                       | Center the window on the program counter, in the asm view         |
+| `t` / `T`                 | Next / previous thread. Centers on its PC in the asm view, its SP in the hex view |
+| `f`                       | Follow mode on / off for the current window (see below)          |
+| `Ctrl-p`                  | Find a region or a thread (see below)                             |
 | `Tab`                     | Switch between the hex view and the asm view                      |
 | `:`                       | Go to an address. Type it in hex, then press `Enter`              |
 | `/`, `n` / `N`            | Fuzzy search, next / previous match (see below)                   |
@@ -93,7 +99,7 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 
 ### Windows
 
-On a wide terminal you can open several memory windows side by side, like vim's `:vsplit`. Each window has its own address and its own hex or asm view. For example, to watch the stack and the code at the same time, press `Ctrl-w v`, then `p` in the new window. The left window shows the stack in hex with the SP marker, and the right window shows the disassembly at the program counter. Both update live.
+On a wide terminal you can open several memory windows side by side, like vim's `:vsplit`. Each window has its own address and its own hex or asm view. For example, to watch the stack and the code at the same time, press `Ctrl-w v`, then `p` in the new window. The left window shows the stack in hex with the SP marker, and the right window shows the disassembly at the program counter. Both update live. Start with `--follow` (or press `f` in each window) and they also keep the SP and PC on screen.
 
 Keys act on the focused window, which has a cyan border. The sidebar follows the focused window. Search highlighting, pause and the SP/PC markers apply to all windows. By default, a hex window takes only the width its rows need, and asm windows share the rest. To resize a window, drag the border between it and the next window, or use `Ctrl-w <` / `Ctrl-w >`. A resized window keeps its width until `Ctrl-w =`. Use `<` or hide the sidebar if the windows get tight.
 
@@ -115,6 +121,33 @@ mview captures the mouse, so to select text in the terminal, hold Shift (Option 
 Matched characters are black on yellow, and rows that do not match are dimmed. `Enter` keeps the search while you scroll. `Esc` clears it.
 
 `n` / `N` put the next / previous matching row at the top of the page. The search continues past the page and skips unmapped gaps. The hex view searches readable regions, up to 64 MB per keypress. The asm view searches executable regions and mapped files with a known section table (so it finds strings too). It searches up to 4 MB per keypress.
+
+### Finder
+
+`Ctrl-p` opens a floating window with two tabs. Type to fuzzy filter the list. Matching is the same as `/`, except the words can match in any order, so `libc text` finds libc's `.text` section.
+
+- **Regions**: every region and executable section, like the sidebar, with the full path of the mapped file.
+- **Threads**: every thread with its id, state (`R` running, `S` sleeping, ...), name, SP, PC and where the PC is. A thread blocked in a syscall also shows the kernel function it waits in (`futex_do_wait` for a mutex or `pthread_join`, `hrtimer_nanosleep` for `sleep`). All such threads share one PC: the instruction after `syscall` in libc's syscall wrapper. `▶` marks the selected thread, and the main thread is marked `main`.
+
+| Key                          | Function                                                    |
+| ---------------------------- | ----------------------------------------------------------- |
+| `Tab`                        | Switch tab. Each tab keeps its own query while the window is open |
+| Up / Down, `Ctrl-p` / `Ctrl-n` | Move the selection (also `Ctrl-k` / `Ctrl-j`, PgUp / PgDn, the mouse wheel) |
+| `Enter`, click               | Go to the region, or select the thread and go to it as `t` does |
+| `Ctrl-u`                     | Clear the query                                             |
+| `Esc`                        | Close                                                       |
+
+## Samples
+
+Programs to point mview at, each built with `make` in its folder:
+
+- `samples/running`: one thread calling three nested functions in a loop. Each function keeps a string on the stack.
+- `samples/sha256`: worker threads (`./sha256 [threads]`, 2 by default) hash 16 messages at a time with SIMD and check every digest against a small rainbow table of known hashes. The hash function is plain C that GCC vectorizes, built three times with `target_clones`. The loader picks the AVX-512 version (zmm registers, `vprold`, `vpternlogd`) when the CPU has it, else AVX2 (ymm), else SSE2. A good target for the threads tab of `Ctrl-p` and for `p` in the asm view.
+
+```shell
+cd samples/sha256 && make && ./sha256 &
+sudo mview -p $! --follow
+```
 
 ## Development on macOS
 

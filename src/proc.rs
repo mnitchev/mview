@@ -128,17 +128,53 @@ pub struct Regs {
     pub pc: u64,
 }
 
-/// Reads the stack pointer and program counter. Tries ptrace first (if allowed), then /proc/<pid>/syscall.
-pub fn registers(pid: i32, use_ptrace: bool) -> Option<Regs> {
-    let via_ptrace = if use_ptrace { ptrace_regs(pid).ok() } else { None };
-    via_ptrace.or_else(|| parse_syscall_regs(&fs::read_to_string(format!("/proc/{pid}/syscall")).ok()?))
+/// Thread ids of the process, the main thread (tid == pid) first. Just the pid when the task list is unreadable.
+pub fn threads(pid: i32) -> Vec<i32> {
+    let mut tids: Vec<i32> = fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    if tids.is_empty() {
+        return vec![pid];
+    }
+    tids.sort_by_key(|&t| (t != pid, t));
+    tids
 }
 
-fn ptrace_regs(pid: i32) -> nix::Result<Regs> {
-    use nix::sys::{ptrace, wait::waitpid};
-    let pid = nix::unistd::Pid::from_raw(pid);
+/// Name and state letter (R running, S sleeping, ...) of a thread, from /proc/<pid>/task/<tid>/stat.
+pub fn thread_stat(pid: i32, tid: i32) -> Option<(String, char)> {
+    parse_stat(&fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?)
+}
+
+/// Kernel function a blocked thread waits in, e.g. "futex_do_wait" or "hrtimer_nanosleep". None while it runs.
+pub fn thread_wchan(pid: i32, tid: i32) -> Option<String> {
+    let w = fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan")).ok()?;
+    let w = w.trim();
+    (!w.is_empty() && w != "0").then(|| w.to_string())
+}
+
+/// stat is "tid (comm) state ...". The name may itself contain spaces and parentheses, so it ends at the last ')'.
+pub fn parse_stat(line: &str) -> Option<(String, char)> {
+    let (open, close) = (line.find('(')?, line.rfind(')')?);
+    let state = line.get(close + 1..)?.split_whitespace().next()?.chars().next()?;
+    Some((line.get(open + 1..close)?.to_string(), state))
+}
+
+/// Reads one thread's stack pointer and program counter. Tries ptrace first (if allowed), then /proc/<pid>/task/<tid>/syscall.
+pub fn registers(pid: i32, tid: i32, use_ptrace: bool) -> Option<Regs> {
+    let via_ptrace = if use_ptrace { ptrace_regs(tid).ok() } else { None };
+    via_ptrace.or_else(|| parse_syscall_regs(&fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall")).ok()?))
+}
+
+/// ptrace works per thread: attaching to `tid` stops only that thread.
+fn ptrace_regs(tid: i32) -> nix::Result<Regs> {
+    use nix::sys::{ptrace, wait::{waitpid, WaitPidFlag}};
+    let pid = nix::unistd::Pid::from_raw(tid);
     ptrace::attach(pid)?;
-    let _ = waitpid(pid, None);
+    // __WALL: without it, waitpid does not see a thread other than the main one.
+    let _ = waitpid(pid, Some(WaitPidFlag::__WALL));
     let regs = getregset(pid);
     ptrace::detach(pid, None)?;
     let regs = regs?;
@@ -205,6 +241,25 @@ mod tests {
         assert_eq!(place(r, &sec(0x3f00, 0x200)), Some((0x1000, 0x1100))); // clipped at the region start
         assert_eq!(place(r, &sec(0x5f00, 0x200)), Some((0x2f00, 0x3000))); // clipped at the region end
         assert_eq!(place(r, &sec(0x6000, 0x10)), None);
+    }
+
+    #[test]
+    fn parses_stat() {
+        assert_eq!(parse_stat("4243 (worker) S 1 4242 ..."), Some(("worker".into(), 'S')));
+        assert_eq!(parse_stat("7 (a) b (c)) R 1 7"), Some(("a) b (c)".into(), 'R')));
+        assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn lists_threads_main_first() {
+        let pid = std::process::id() as i32;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || rx.recv());
+        let tids = threads(pid);
+        assert_eq!(tids[0], pid);
+        assert!(tids.len() >= 2);
+        drop(tx);
+        let _ = worker.join();
     }
 
     #[test]
