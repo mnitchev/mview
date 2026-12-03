@@ -152,6 +152,16 @@ struct Pane {
     rows: usize,
     /// Bytes shown at the last draw, to flash the ones that changed.
     prev: (u64, Vec<Option<u8>>),
+    /// Width set by dragging the window's right border or `Ctrl-w <` / `>`. None: automatic.
+    width: Option<u16>,
+}
+
+/// What a left-button drag is resizing.
+#[derive(Clone, Copy)]
+enum Drag {
+    Sidebar,
+    /// The border to the right of window `i`.
+    Window(usize),
 }
 
 /// A sidebar entry: a region, or an executable section inside one.
@@ -198,8 +208,8 @@ struct App {
     side_width: Option<u16>,
     /// Sidebar area from the last draw, for mouse hits.
     side_area: Rect,
-    /// True while the sidebar border is being dragged.
-    dragging: bool,
+    /// The border being dragged, if any.
+    dragging: Option<Drag>,
 }
 
 fn main() {
@@ -245,7 +255,7 @@ fn run() -> io::Result<()> {
         side_current: None,
         side_width: None,
         side_area: Rect::default(),
-        dragging: false,
+        dragging: None,
     };
     app.load_elf();
     app.goto(start);
@@ -429,8 +439,16 @@ impl App {
         let n = self.panes.len();
         match key {
             KeyCode::Char('v' | 's') => {
-                self.panes.insert(self.focus + 1, self.pane.clone());
+                self.panes.insert(self.focus + 1, Pane { width: None, ..self.pane.clone() });
                 self.set_focus(self.focus + 1);
+            }
+            KeyCode::Char(c @ ('<' | '>')) => {
+                let w = self.pane.width.unwrap_or(self.pane_areas.get(self.focus).map_or(80, |a| a.width));
+                self.pane.width = Some(if c == '>' { w + 4 } else { w.saturating_sub(4).max(10) });
+            }
+            KeyCode::Char('=') => {
+                self.pane.width = None;
+                self.panes.iter_mut().for_each(|p| p.width = None);
             }
             KeyCode::Char('c' | 'q') if n > 1 => {
                 self.panes.remove(self.focus);
@@ -443,6 +461,15 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.set_focus((self.focus + 1).min(n - 1)),
             _ => {}
         }
+    }
+
+    /// Window `i` whose right border (or the next window's left border) is at `x`. Not the last window.
+    fn window_border_at(&self, x: u16, y: u16) -> Option<usize> {
+        let areas = &self.pane_areas;
+        (0..areas.len().saturating_sub(1)).find(|&i| {
+            let border = areas[i].right();
+            (x == border || x + 1 == border) && (areas[i].y..areas[i].bottom()).contains(&y)
+        })
     }
 
     fn pane_at(&self, x: u16, y: u16) -> Option<usize> {
@@ -468,7 +495,11 @@ impl App {
                 let i = self.pane_at(x, y).unwrap_or(self.focus);
                 self.with_pane(i, |app| app.scroll(rows));
             }
-            MouseEventKind::Down(MouseButton::Left) if x == border || x + 1 == border => self.dragging = true,
+            MouseEventKind::Down(MouseButton::Left) if x == border || x + 1 == border => self.dragging = Some(Drag::Sidebar),
+            // Between two windows: the right border of window i, or the left border of window i + 1.
+            MouseEventKind::Down(MouseButton::Left) if self.window_border_at(x, y).is_some() => {
+                self.dragging = self.window_border_at(x, y).map(Drag::Window);
+            }
             MouseEventKind::Down(MouseButton::Left) if self.side_area.contains(Position { x, y }) => {
                 // The list starts one row below the sidebar's top border.
                 let row = y.checked_sub(self.side_area.y + 1).filter(|r| *r + 2 < self.side_area.height);
@@ -481,8 +512,15 @@ impl App {
                     self.set_focus(i);
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.side_width = Some(x + 1),
-            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            MouseEventKind::Drag(MouseButton::Left) => match self.dragging {
+                Some(Drag::Sidebar) => self.side_width = Some(x + 1),
+                Some(Drag::Window(i)) => {
+                    let left = self.pane_areas[i].x;
+                    self.with_pane(i, |app| app.pane.width = Some((x + 1).saturating_sub(left).max(10)));
+                }
+                None => {}
+            },
+            MouseEventKind::Up(MouseButton::Left) => self.dragging = None,
             _ => {}
         }
     }
@@ -757,10 +795,14 @@ impl App {
         f.render_widget(List::new(items).block(Block::bordered().title(" Regions ")), side);
 
         // Windows, side by side.
-        // A hex window needs only its row width. Asm windows share the rest.
+        // A resized window keeps its width. Otherwise a hex window needs only its row width, and asm windows share the rest.
         let sizes = (0..self.panes.len()).map(|i| {
-            let asm = if i == self.focus { self.pane.asm_view } else { self.panes[i].asm_view };
-            if asm { Constraint::Fill(1) } else { Constraint::Max(row_width as u16) }
+            let p = if i == self.focus { &self.pane } else { &self.panes[i] };
+            match p.width {
+                Some(w) => Constraint::Length(w),
+                None if p.asm_view => Constraint::Fill(1),
+                None => Constraint::Max(row_width as u16),
+            }
         });
         let areas = Layout::horizontal(sizes.collect::<Vec<_>>()).split(hex);
         self.pane_areas = areas.to_vec();
