@@ -101,4 +101,6 @@ Matched characters are black on yellow, and rows that do not match are dimmed. `
 
 ## Demo
 
-[![asciicast](https://asciinema.org/a/2kkflprFvhwt5QNrKylCAm0Da.svg)](https://asciinema.org/a/2kkflprFvhwt5QNrKylCAm0Da)
+![mview demo: stack view, disassembly at the program counter, pause, fuzzy search, sections and strings](docs/demo.gif)
+
+The source recording is [`docs/demo.cast`](docs/demo.cast). Play it with `asciinema play docs/demo.cast`. To re-record it after a UI change, run `./dev.sh bash scripts/record-demo.sh`.
