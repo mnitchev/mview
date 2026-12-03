@@ -21,9 +21,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.3.0/mview-v0.3.0-linux-amd64
-chmod +x mview-v0.3.0-linux-amd64
-sudo mv mview-v0.3.0-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.4.0/mview-v0.4.0-linux-amd64
+chmod +x mview-v0.4.0-linux-amd64
+sudo mv mview-v0.4.0-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):
@@ -83,14 +83,23 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 | `Tab`                     | Switch between the hex view and the asm view                      |
 | `:`                       | Go to an address. Type it in hex, then press `Enter`              |
 | `/`, `n` / `N`            | Fuzzy search, next / previous match (see below)                   |
+| `Ctrl-w v`                | Split: open a new window to the right of the current one          |
+| `Ctrl-w c`                | Close the current window                                          |
+| `Ctrl-w w`, `Ctrl-w h/l`  | Focus the next window, or the window to the left / right          |
 | `<` / `>` / `=`           | Narrow / widen the region sidebar, or reset it to automatic       |
 | `Esc`                     | Cancel a pending count, `g`, prompt or search                     |
 | `q` / `Ctrl-c`            | Quit                                                              |
 
+### Windows
+
+On a wide terminal you can open several memory windows side by side, like vim's `:vsplit`. Each window has its own address and its own hex or asm view. For example, to watch the stack and the code at the same time, press `Ctrl-w v`, then `p` in the new window. The left window shows the stack in hex with the SP marker, and the right window shows the disassembly at the program counter. Both update live.
+
+Keys act on the focused window, which has a cyan border. The sidebar follows the focused window. Search highlighting, pause and the SP/PC markers apply to all windows. A hex window takes only the width its rows need, and asm windows share the rest. Use `<` or hide the sidebar if the windows get tight.
+
 ### Mouse
 
 - The wheel scrolls the pane under the pointer. Over the memory view it moves 3 rows or instructions. Over the sidebar it moves the region list, and the view stays put. The list scrolls back to show the current entry when you move to another region or section.
-- A click on a region or section in the sidebar goes there.
+- A click on a region or section in the sidebar goes there. A click on a window focuses it. The wheel scrolls the window under the pointer, even when another window has focus.
 - Dragging the border between the sidebar and the memory view resizes the sidebar. Drag it to the left edge to hide the sidebar.
 
 mview captures the mouse, so to select text in the terminal, hold Shift (Option in iTerm2 on macOS) while you drag.

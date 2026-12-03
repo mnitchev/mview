@@ -141,6 +141,19 @@ fn parse_hex(s: &str) -> Result<u64, String> {
     u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).map_err(|_| format!("invalid hex address: {s}"))
 }
 
+/// One memory window. Windows split the screen side by side (`Ctrl-w v`).
+#[derive(Clone, Default)]
+struct Pane {
+    /// Address of the top-left byte (hex view) or first instruction (asm view).
+    addr: u64,
+    /// Show disassembly instead of hex.
+    asm_view: bool,
+    /// Visible rows, updated on every draw.
+    rows: usize,
+    /// Bytes shown at the last draw, to flash the ones that changed.
+    prev: (u64, Vec<Option<u8>>),
+}
+
 /// A sidebar entry: a region, or an executable section inside one.
 struct Place {
     start: u64,
@@ -159,14 +172,15 @@ struct App {
     pc: Option<u64>,
     /// True while we hold the target stopped with SIGSTOP.
     paused: bool,
-    /// Show disassembly instead of hex.
-    asm_view: bool,
     dis: Disasm,
-    /// Address of the top-left byte (hex view) or first instruction (asm view).
-    addr: u64,
-    /// Visible rows, updated on every draw.
-    rows: usize,
-    prev: (u64, Vec<Option<u8>>),
+    /// The focused window's state. Code reads and writes the current window through this field.
+    pane: Pane,
+    /// Every window, left to right. The focused window's slot is stale: its live state is in `pane`.
+    /// `with_pane` swaps another window in to draw or scroll it.
+    panes: Vec<Pane>,
+    focus: usize,
+    /// Window areas from the last draw, for mouse hits.
+    pane_areas: Vec<Rect>,
     changed: HashMap<u64, Instant>,
     refreshed: Instant,
     /// Some while a prompt is open: `:` (jump) or `/` (search), with the text typed so far.
@@ -216,11 +230,11 @@ fn run() -> io::Result<()> {
         sp,
         pc: regs.map(|r| r.pc),
         paused: false,
-        asm_view: false,
         dis: Disasm::new(),
-        addr: 0,
-        rows: 0,
-        prev: (0, Vec::new()),
+        pane: Pane::default(),
+        panes: vec![Pane::default()],
+        focus: 0,
+        pane_areas: Vec::new(),
         changed: HashMap::new(),
         refreshed: Instant::now(),
         prompt: None,
@@ -342,19 +356,19 @@ impl App {
         out
     }
 
-    /// Index of the innermost place that contains `self.addr`.
+    /// Index of the innermost place that contains `self.pane.addr`.
     /// The hex view's top row covers `width` bytes, so a place that starts inside that row counts.
     fn current_place(&self, places: &[Place]) -> Option<usize> {
-        let row_end = self.addr + if self.asm_view { 1 } else { self.width() };
-        places.iter().rposition(|p| p.start < row_end && self.addr < p.end)
+        let row_end = self.pane.addr + if self.pane.asm_view { 1 } else { self.width() };
+        places.iter().rposition(|p| p.start < row_end && self.pane.addr < p.end)
     }
 
     /// `h` / `l`: moves `n` places back or forward.
     fn step_places(&mut self, places: &[Place], forward: bool, n: i64) {
-        let w = if self.asm_view { 1 } else { self.width() };
+        let w = if self.pane.asm_view { 1 } else { self.width() };
         for _ in 0..n {
-            if let Some(a) = step_place(places.iter().map(|p| p.start), self.addr, forward, w) {
-                self.addr = a;
+            if let Some(a) = step_place(places.iter().map(|p| p.start), self.pane.addr, forward, w) {
+                self.pane.addr = a;
             }
         }
     }
@@ -369,28 +383,70 @@ impl App {
 
     /// Hex view aligns to rows. Asm view keeps the exact address, since it must start on an instruction.
     fn goto(&mut self, addr: u64) {
-        self.addr = if self.asm_view { addr } else { addr - addr % self.width() };
+        self.pane.addr = if self.pane.asm_view { addr } else { addr - addr % self.width() };
     }
 
     /// Moves by rows (hex view) or instructions (asm view).
     fn scroll(&mut self, rows: i64) {
-        if !self.asm_view {
-            self.addr = self.addr.saturating_add_signed(rows * self.width() as i64);
+        if !self.pane.asm_view {
+            self.pane.addr = self.pane.addr.saturating_add_signed(rows * self.width() as i64);
             return;
         }
         let data = self.data_ranges();
         // ponytail: one decode per instruction, so huge counts are capped.
         for _ in 0..rows.unsigned_abs().min(10_000) {
             let next = if rows > 0 {
-                let insn = self.dis.decode(&self.read(self.addr, self.dis.row_bytes()), self.addr, 1, &data);
+                let insn = self.dis.decode(&self.read(self.pane.addr, self.dis.row_bytes()), self.pane.addr, 1, &data);
                 insn.first().map(|i| i.end())
             } else {
-                let start = self.addr.saturating_sub(64);
-                self.dis.prev_start(&self.read(start, (self.addr - start) as usize), self.addr, &data)
+                let start = self.pane.addr.saturating_sub(64);
+                self.dis.prev_start(&self.read(start, (self.pane.addr - start) as usize), self.pane.addr, &data)
             };
             // Unreadable memory: move by a fixed step so the view still scrolls.
-            self.addr = next.unwrap_or(if rows > 0 { self.addr.saturating_add(16) } else { self.addr.saturating_sub(16) });
+            self.pane.addr = next.unwrap_or(if rows > 0 { self.pane.addr.saturating_add(16) } else { self.pane.addr.saturating_sub(16) });
         }
+    }
+
+    /// Runs `f` with window `i` swapped into `self.pane`.
+    fn with_pane<R>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        if i == self.focus {
+            return f(self);
+        }
+        std::mem::swap(&mut self.pane, &mut self.panes[i]);
+        let r = f(self);
+        std::mem::swap(&mut self.pane, &mut self.panes[i]);
+        r
+    }
+
+    fn set_focus(&mut self, i: usize) {
+        std::mem::swap(&mut self.pane, &mut self.panes[self.focus]);
+        self.focus = i;
+        std::mem::swap(&mut self.pane, &mut self.panes[i]);
+    }
+
+    /// `Ctrl-w` followed by `key`: vim's window commands.
+    fn window_command(&mut self, key: KeyCode) {
+        let n = self.panes.len();
+        match key {
+            KeyCode::Char('v' | 's') => {
+                self.panes.insert(self.focus + 1, self.pane.clone());
+                self.set_focus(self.focus + 1);
+            }
+            KeyCode::Char('c' | 'q') if n > 1 => {
+                self.panes.remove(self.focus);
+                self.focus = self.focus.min(n - 2);
+                std::mem::swap(&mut self.pane, &mut self.panes[self.focus]);
+            }
+            KeyCode::Char('c' | 'q') => self.status = "cannot close the last window".into(),
+            KeyCode::Char('w') => self.set_focus((self.focus + 1) % n),
+            KeyCode::Char('h') | KeyCode::Left => self.set_focus(self.focus.saturating_sub(1)),
+            KeyCode::Char('l') | KeyCode::Right => self.set_focus((self.focus + 1).min(n - 1)),
+            _ => {}
+        }
+    }
+
+    fn pane_at(&self, x: u16, y: u16) -> Option<usize> {
+        self.pane_areas.iter().position(|a| a.contains(Position { x, y }))
     }
 
     fn resize_side(&mut self, delta: i64) {
@@ -407,14 +463,22 @@ impl App {
             // The wheel scrolls whichever pane is under the pointer. The offset is clamped at the next draw.
             MouseEventKind::ScrollDown if self.side_area.contains(Position { x, y }) => self.side_offset += 3,
             MouseEventKind::ScrollUp if self.side_area.contains(Position { x, y }) => self.side_offset = self.side_offset.saturating_sub(3),
-            MouseEventKind::ScrollDown => self.scroll(3),
-            MouseEventKind::ScrollUp => self.scroll(-3),
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let rows = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                let i = self.pane_at(x, y).unwrap_or(self.focus);
+                self.with_pane(i, |app| app.scroll(rows));
+            }
             MouseEventKind::Down(MouseButton::Left) if x == border || x + 1 == border => self.dragging = true,
             MouseEventKind::Down(MouseButton::Left) if self.side_area.contains(Position { x, y }) => {
                 // The list starts one row below the sidebar's top border.
                 let row = y.checked_sub(self.side_area.y + 1).filter(|r| *r + 2 < self.side_area.height);
                 if let Some(p) = row.and_then(|r| self.places().into_iter().nth(self.side_offset + r as usize)) {
                     self.goto(p.start);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(i) = self.pane_at(x, y) {
+                    self.set_focus(i);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.side_width = Some(x + 1),
@@ -458,6 +522,10 @@ impl App {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let pending = std::mem::take(&mut self.pending);
+        if pending == "^W" {
+            self.window_command(key.code);
+            return true;
+        }
         // Count prefix, e.g. "10j". A leading 0 is not a count, same as vim.
         if let KeyCode::Char(c @ '0'..='9') = key.code {
             if !ctrl && (c != '0' || !pending.is_empty()) && pending.bytes().all(|b| b.is_ascii_digit()) {
@@ -466,12 +534,13 @@ impl App {
             }
         }
         let n = pending.trim_end_matches('g').parse::<i64>().unwrap_or(1).clamp(1, 1 << 20);
-        let page = self.rows.max(1) as i64;
+        let page = self.pane.rows.max(1) as i64;
         let places = self.places();
         let here = self.current_place(&places).map(|i| (places[i].start, places[i].end));
 
         match key.code {
             KeyCode::Char('c') if ctrl => return false,
+            KeyCode::Char('w') if ctrl => self.pending = "^W".into(),
             KeyCode::Char('d') if ctrl => self.scroll(n * (page / 2).max(1)),
             KeyCode::Char('u') if ctrl => self.scroll(-n * (page / 2).max(1)),
             KeyCode::Char('f') if ctrl => self.scroll(n * page),
@@ -497,7 +566,7 @@ impl App {
                 if let Some((start, end)) = here {
                     self.goto(end);
                     self.scroll(-page);
-                    if self.addr < start {
+                    if self.pane.addr < start {
                         self.goto(start);
                     }
                 }
@@ -511,7 +580,7 @@ impl App {
             },
             KeyCode::Char('p') => match self.pc {
                 Some(pc) => {
-                    self.asm_view = true;
+                    self.pane.asm_view = true;
                     self.goto(pc);
                 }
                 None => self.status = "program counter unknown".into(),
@@ -520,8 +589,8 @@ impl App {
             KeyCode::Char('>') => self.resize_side(2 * n),
             KeyCode::Char('=') => self.side_width = None,
             KeyCode::Tab => {
-                self.asm_view = !self.asm_view;
-                self.goto(self.addr);
+                self.pane.asm_view = !self.pane.asm_view;
+                self.goto(self.pane.addr);
             }
             KeyCode::Char(':') => self.prompt = Some((':', String::new())),
             KeyCode::Char('/') => self.prompt = Some(('/', String::new())),
@@ -548,7 +617,7 @@ impl App {
     /// Rows starting in `lo..hi`, as (start, end, text). Hex rows are aligned to the row width.
     /// Asm rows are decoded from `lo`. The last instruction may run past `hi`.
     fn rows_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64, String)> {
-        if self.asm_view {
+        if self.pane.asm_view {
             let bytes = self.read(lo, (hi - lo) as usize + self.dis.row_bytes());
             let insns = self.dis.decode(&bytes, lo, usize::MAX, &self.data_ranges());
             insns.iter().take_while(|i| i.addr < hi).map(|i| (i.addr, i.end(), insn_text(i))).collect()
@@ -570,10 +639,10 @@ impl App {
             self.status = "no search, press / first".into();
             return;
         }
-        let (chunk, limit) = if self.asm_view { (1 << 16, 4 << 20) } else { (self.width() << 16, 64 << 20) };
+        let (chunk, limit) = if self.pane.asm_view { (1 << 16, 4 << 20) } else { (self.width() << 16, 64 << 20) };
         let mut ranges = Vec::new();
         for r in self.regions.iter().filter(|r| r.perms.starts_with('r')) {
-            if !self.asm_view {
+            if !self.pane.asm_view {
                 ranges.push((r.start, r.end));
             } else if r.perms.contains('x') || self.elf.get(&r.path).is_some_and(|s| !s.is_empty()) {
                 // Code, plus mapped files whose data the asm view can show as strings. Anonymous data would only
@@ -584,7 +653,7 @@ impl App {
         if !forward {
             ranges.reverse();
         }
-        let here = self.addr;
+        let here = self.pane.addr;
         let mut scanned = 0;
         for (start, end) in ranges {
             if forward {
@@ -687,9 +756,25 @@ impl App {
         });
         f.render_widget(List::new(items).block(Block::bordered().title(" Regions ")), side);
 
-        // Hex view.
-        let region = current.map(|i| &self.regions[places[i].region]);
-        let section = region.and_then(|r| self.sections(r).find(|(a, b, _)| (*a..*b).contains(&self.addr)));
+        // Windows, side by side.
+        // A hex window needs only its row width. Asm windows share the rest.
+        let sizes = (0..self.panes.len()).map(|i| {
+            let asm = if i == self.focus { self.pane.asm_view } else { self.panes[i].asm_view };
+            if asm { Constraint::Fill(1) } else { Constraint::Max(row_width as u16) }
+        });
+        let areas = Layout::horizontal(sizes.collect::<Vec<_>>()).split(hex);
+        self.pane_areas = areas.to_vec();
+        for (i, area) in areas.iter().enumerate() {
+            let focused = i == self.focus && self.panes.len() > 1;
+            self.with_pane(i, |app| app.draw_pane(f, *area, &places, focused));
+        }
+
+        self.draw_status(f, status);
+    }
+
+    fn draw_pane(&mut self, f: &mut Frame, area: Rect, places: &[Place], focused: bool) {
+        let region = self.current_place(places).map(|i| &self.regions[places[i].region]);
+        let section = region.and_then(|r| self.sections(r).find(|(a, b, _)| (*a..*b).contains(&self.pane.addr)));
         let section = section.map_or(String::new(), |(_, _, s)| format!("{} ", s.name));
         let title = match region {
             Some(r) => format!(
@@ -699,14 +784,16 @@ impl App {
             ),
             None => " unmapped ".into(),
         };
-        let mode = if self.asm_view { " asm " } else { " hex " };
+        let mode = if self.pane.asm_view { " asm " } else { " hex " };
         let block = Block::bordered().title(Line::from(vec![mode.black().on_cyan(), format!(" {section}").green().bold(), title.into()]));
-        self.rows = block.inner(hex).height as usize;
-        let lines = if self.asm_view { self.asm_lines() } else { self.hex_lines() };
-        f.render_widget(Paragraph::new(lines).block(block), hex);
+        // With several windows, the focused one has a cyan border.
+        let block = if focused { block.border_style(Style::new().cyan().bold()) } else { block };
+        self.pane.rows = block.inner(area).height as usize;
+        let lines = if self.pane.asm_view { self.asm_lines() } else { self.hex_lines() };
+        f.render_widget(Paragraph::new(lines).block(block), area);
+    }
 
-
-        // Status bar.
+    fn draw_status(&mut self, f: &mut Frame, status: Rect) {
         let line = if let Some((kind, text)) = &self.prompt {
             let help = if *kind == ':' { "  hex address, Enter / Esc" } else { "  fuzzy search on this page, Enter keeps it, Esc clears" };
             Line::from(vec![kind.to_string().bold(), text.clone().into(), "█".into(), help.dark_gray()])
@@ -729,7 +816,7 @@ impl App {
             if !self.search.is_empty() {
                 spans.push(format!(" /{} ", self.search).black().on_light_yellow());
             }
-            for (key, what) in [("j/k", "row"), ("^d/^u", "half page"), ("h/l", "region"), ("gg/G", "top/end"), ("s", "sp"), ("p", "pc"), ("Space", "pause"), ("Tab", "hex/asm"), (":", "jump"), ("/", "search"), ("q", "quit")] {
+            for (key, what) in [("j/k", "row"), ("^d/^u", "half page"), ("h/l", "region"), ("gg/G", "top/end"), ("s", "sp"), ("p", "pc"), ("Space", "pause"), ("Tab", "hex/asm"), ("^w v", "split"), (":", "jump"), ("/", "search"), ("q", "quit")] {
                 spans.push(format!("  {key}").bold());
                 spans.push(format!(" {what}").dark_gray());
             }
@@ -740,12 +827,12 @@ impl App {
 
     fn hex_lines(&mut self) -> Vec<Line<'static>> {
         let w = self.args.width as usize;
-        let bytes = self.read(self.addr, self.rows * w);
+        let bytes = self.read(self.pane.addr, self.pane.rows * w);
 
         let now = Instant::now();
-        let (paddr, pbytes) = std::mem::replace(&mut self.prev, (self.addr, bytes.clone()));
+        let (paddr, pbytes) = std::mem::replace(&mut self.pane.prev, (self.pane.addr, bytes.clone()));
         for (i, b) in bytes.iter().enumerate() {
-            let a = self.addr + i as u64;
+            let a = self.pane.addr + i as u64;
             let old = a.checked_sub(paddr).and_then(|o| pbytes.get(o as usize));
             if let (Some(Some(old)), Some(b)) = (old, b) {
                 if old != b {
@@ -759,7 +846,7 @@ impl App {
             .chunks(w)
             .enumerate()
             .map(|(row, chunk)| {
-                let base = self.addr + (row * w) as u64;
+                let base = self.pane.addr + (row * w) as u64;
                 let ascii: Vec<char> = chunk.iter().map(|b| ascii(*b)).collect();
                 let hits = self.search_hits(&ascii.iter().collect::<String>());
                 let style = |i: usize, b: Option<u8>| match &hits {
@@ -785,10 +872,10 @@ impl App {
     }
 
     fn asm_lines(&self) -> Vec<Line<'static>> {
-        let bytes = self.read(self.addr, self.rows * self.dis.row_bytes());
-        let insns = self.dis.decode(&bytes, self.addr, self.rows, &self.data_ranges());
+        let bytes = self.read(self.pane.addr, self.pane.rows * self.dis.row_bytes());
+        let insns = self.dis.decode(&bytes, self.pane.addr, self.pane.rows, &self.data_ranges());
         if insns.is_empty() {
-            return vec![Line::from(format!("{:012x}  unreadable", self.addr)).dark_gray()];
+            return vec![Line::from(format!("{:012x}  unreadable", self.pane.addr)).dark_gray()];
         }
         insns
             .iter()
