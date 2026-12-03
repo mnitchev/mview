@@ -21,9 +21,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.2.0/mview-v0.2.0-linux-amd64
-chmod +x mview-v0.2.0-linux-amd64
-sudo mv mview-v0.2.0-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.2.1/mview-v0.2.1-linux-amd64
+chmod +x mview-v0.2.1-linux-amd64
+sudo mv mview-v0.2.1-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):

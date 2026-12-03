@@ -105,6 +105,33 @@ fn fuzzy_matches_terms_within_tokens() {
     assert_eq!(fuzzy("", "anything"), Some(vec![]));
 }
 
+/// Next (or previous) place start after `addr`, aligned down to the row width `w`. The comparison uses the
+/// aligned start. Otherwise a start inside the current row (e.g. `.init` at 0x5d8 on row 0x5d0) is picked
+/// again on every press, and `l` gets stuck.
+fn step_place(starts: impl DoubleEndedIterator<Item = u64>, addr: u64, forward: bool, w: u64) -> Option<u64> {
+    let mut aligned = starts.map(|a| a - a % w);
+    if forward { aligned.find(|&a| a > addr) } else { aligned.rev().find(|&a| a < addr) }
+}
+
+#[cfg(test)]
+#[test]
+fn step_place_does_not_stick_on_unaligned_starts() {
+    let starts = [0x000, 0x5d8, 0x600, 0x680, 0x83c, 0x1000];
+    let walk = |forward: bool, from: u64| {
+        let mut out = vec![];
+        let mut at = from;
+        while let Some(a) = step_place(starts.iter().copied(), at, forward, 16) {
+            out.push(a);
+            at = a;
+        }
+        out
+    };
+    assert_eq!(walk(true, 0), [0x5d0, 0x600, 0x680, 0x830, 0x1000]);
+    assert_eq!(walk(false, 0x1000), [0x830, 0x680, 0x600, 0x5d0, 0x000]);
+    // Asm view (width 1) uses exact starts.
+    assert_eq!(step_place(starts.iter().copied(), 0x5d8, true, 1), Some(0x600));
+}
+
 fn parse_hex(s: &str) -> Result<u64, String> {
     let s = s.trim();
     u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).map_err(|_| format!("invalid hex address: {s}"))
@@ -290,8 +317,20 @@ impl App {
     }
 
     /// Index of the innermost place that contains `self.addr`.
+    /// The hex view's top row covers `width` bytes, so a place that starts inside that row counts.
     fn current_place(&self, places: &[Place]) -> Option<usize> {
-        places.iter().rposition(|p| p.start <= self.addr && self.addr < p.end)
+        let row_end = self.addr + if self.asm_view { 1 } else { self.width() };
+        places.iter().rposition(|p| p.start < row_end && self.addr < p.end)
+    }
+
+    /// `h` / `l`: moves `n` places back or forward.
+    fn step_places(&mut self, places: &[Place], forward: bool, n: i64) {
+        let w = if self.asm_view { 1 } else { self.width() };
+        for _ in 0..n {
+            if let Some(a) = step_place(places.iter().map(|p| p.start), self.addr, forward, w) {
+                self.addr = a;
+            }
+        }
     }
 
     fn width(&self) -> u64 {
@@ -407,20 +446,9 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                for _ in 0..n {
-                    if let Some(p) = places.iter().rev().find(|p| p.start < self.addr) {
-                        self.goto(p.start);
-                    }
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                for _ in 0..n {
-                    if let Some(p) = places.iter().find(|p| p.start > self.addr) {
-                        self.goto(p.start);
-                    }
-                }
-            }
+            KeyCode::Char(c @ ('h' | 'l')) => self.step_places(&places, c == 'l', n),
+            KeyCode::Left => self.step_places(&places, false, n),
+            KeyCode::Right => self.step_places(&places, true, n),
             KeyCode::Char('s') => match self.sp {
                 Some(sp) => self.goto(sp),
                 None => self.status = "stack pointer unknown".into(),
