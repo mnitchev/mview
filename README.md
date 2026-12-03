@@ -14,6 +14,8 @@ maps are available and how they are read see
 [/proc/[pid]/maps](https://man7.org/linux/man-pages/man5/proc.5.html) and
 [/proc/[pid]/mem](https://man7.org/linux/man-pages/man5/proc.5.html).
 
+![mview demo: stack view, disassembly at the program counter, pause, fuzzy search, sections and strings](docs/demo.gif)
+
 ## Installation and running
 
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
@@ -98,9 +100,5 @@ Matched characters are black on yellow, and rows that do not match are dimmed. `
 ## Development on macOS
 
 `./dev.sh` builds mview in a Linux container (Docker or OrbStack) and runs it against `samples/running`. To run another command in the container, pass it as arguments, for example `./dev.sh cargo test`.
-
-## Demo
-
-![mview demo: stack view, disassembly at the program counter, pause, fuzzy search, sections and strings](docs/demo.gif)
 
 The source recording is [`docs/demo.cast`](docs/demo.cast). Play it with `asciinema play docs/demo.cast`. To re-record it after a UI change, run `./dev.sh bash scripts/record-demo.sh`.
