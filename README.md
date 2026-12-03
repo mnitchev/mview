@@ -21,9 +21,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.2.1/mview-v0.2.1-linux-amd64
-chmod +x mview-v0.2.1-linux-amd64
-sudo mv mview-v0.2.1-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.3.0/mview-v0.3.0-linux-amd64
+chmod +x mview-v0.3.0-linux-amd64
+sudo mv mview-v0.3.0-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):
@@ -83,8 +83,17 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 | `Tab`                     | Switch between the hex view and the asm view                      |
 | `:`                       | Go to an address. Type it in hex, then press `Enter`              |
 | `/`, `n` / `N`            | Fuzzy search, next / previous match (see below)                   |
+| `<` / `>` / `=`           | Narrow / widen the region sidebar, or reset it to automatic       |
 | `Esc`                     | Cancel a pending count, `g`, prompt or search                     |
 | `q` / `Ctrl-c`            | Quit                                                              |
+
+### Mouse
+
+- The wheel scrolls the memory view (3 rows or instructions).
+- A click on a region or section in the sidebar goes there.
+- Dragging the border between the sidebar and the memory view resizes the sidebar. Drag it to the left edge to hide the sidebar.
+
+mview captures the mouse, so to select text in the terminal, hold Shift (Option in iTerm2 on macOS) while you drag.
 
 ### Search
 

@@ -12,8 +12,12 @@ use std::time::{Duration, Instant};
 use asm::{Disasm, Kind};
 use clap::Parser;
 use proc::{Region, Section};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListState, Paragraph};
@@ -173,6 +177,12 @@ struct App {
     pending: String,
     status: String,
     list: ListState,
+    /// Sidebar width chosen with the mouse or `<` / `>`. None: automatic (hidden when the terminal is narrow).
+    side_width: Option<u16>,
+    /// Sidebar area from the last draw, for mouse hits.
+    side_area: Rect,
+    /// True while the sidebar border is being dragged.
+    dragging: bool,
 }
 
 fn main() {
@@ -215,12 +225,23 @@ fn run() -> io::Result<()> {
         pending: String::new(),
         status: String::new(),
         list: ListState::default(),
+        side_width: None,
+        side_area: Rect::default(),
+        dragging: false,
     };
     app.load_elf();
     app.goto(start);
 
     let mut term = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture)?;
+    // ratatui's hook restores the terminal on a panic. Turn mouse capture off first, or the shell receives mouse codes.
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        restore(info);
+    }));
     let res = app.run(&mut term);
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     res
 }
@@ -242,10 +263,11 @@ impl App {
             }
             term.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(100))? {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press && !self.on_key(k) {
-                        return Ok(());
-                    }
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press && !self.on_key(k) => return Ok(()),
+                    Event::Mouse(m) => self.on_mouse(m),
+                    // Resize needs nothing: the next draw uses the new size.
+                    _ => {}
                 }
             }
         }
@@ -367,6 +389,33 @@ impl App {
         }
     }
 
+    fn resize_side(&mut self, delta: i64) {
+        let w = self.side_width.unwrap_or(self.side_area.width) as i64;
+        self.side_width = Some((w + delta).clamp(0, 200) as u16);
+    }
+
+    /// Wheel scrolls the view. A click on a sidebar entry goes there. Dragging the sidebar border resizes it.
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let (x, y) = (m.column, m.row);
+        // The column where the view's left border starts. The sidebar's right border is just before it.
+        let border = self.side_area.right();
+        match m.kind {
+            MouseEventKind::ScrollDown => self.scroll(3),
+            MouseEventKind::ScrollUp => self.scroll(-3),
+            MouseEventKind::Down(MouseButton::Left) if x == border || x + 1 == border => self.dragging = true,
+            MouseEventKind::Down(MouseButton::Left) if self.side_area.contains(Position { x, y }) => {
+                // The list starts one row below the sidebar's top border.
+                let row = y.checked_sub(self.side_area.y + 1).filter(|r| *r + 2 < self.side_area.height);
+                if let Some(p) = row.and_then(|r| self.places().into_iter().nth(self.list.offset() + r as usize)) {
+                    self.goto(p.start);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.side_width = Some(x + 1),
+            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            _ => {}
+        }
+    }
+
     /// Returns false to quit.
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.status.clear();
@@ -460,6 +509,9 @@ impl App {
                 }
                 None => self.status = "program counter unknown".into(),
             },
+            KeyCode::Char('<') => self.resize_side(-2 * n),
+            KeyCode::Char('>') => self.resize_side(2 * n),
+            KeyCode::Char('=') => self.side_width = None,
             KeyCode::Tab => {
                 self.asm_view = !self.asm_view;
                 self.goto(self.addr);
@@ -589,8 +641,14 @@ impl App {
         // Hex row: marker, address, 3 chars per byte plus a gap per 8-byte group, optional ASCII column, borders.
         let w = self.args.width as usize;
         let row_width = 15 + 3 * w + w.div_ceil(8) + if self.args.print_bytes { 0 } else { w + 4 } + 2;
-        let side_width = if (main.width as usize) >= 32 + row_width { 32 } else { 0 };
+        let side_width = match self.side_width {
+            // Keep at least a sliver of the view so its border can still be grabbed.
+            Some(w) => w.min(main.width.saturating_sub(4)),
+            None if (main.width as usize) >= 32 + row_width => 32,
+            None => 0,
+        };
         let [side, hex] = Layout::horizontal([Constraint::Length(side_width), Constraint::Fill(1)]).areas(main);
+        self.side_area = side;
         let places = self.places();
         let current = self.current_place(&places);
 
