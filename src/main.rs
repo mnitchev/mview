@@ -20,7 +20,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 /// How long a changed byte stays highlighted.
@@ -176,7 +176,10 @@ struct App {
     /// Keys typed so far of a multi-key command, e.g. "12" or "g" (vim's showcmd).
     pending: String,
     status: String,
-    list: ListState,
+    /// First sidebar entry shown. The wheel over the sidebar moves it, independently of the memory view.
+    side_offset: usize,
+    /// Sidebar entry that was current at the last draw. When it changes, the list scrolls to show the new one.
+    side_current: Option<usize>,
     /// Sidebar width chosen with the mouse or `<` / `>`. None: automatic (hidden when the terminal is narrow).
     side_width: Option<u16>,
     /// Sidebar area from the last draw, for mouse hits.
@@ -224,7 +227,8 @@ fn run() -> io::Result<()> {
         search: String::new(),
         pending: String::new(),
         status: String::new(),
-        list: ListState::default(),
+        side_offset: 0,
+        side_current: None,
         side_width: None,
         side_area: Rect::default(),
         dragging: false,
@@ -400,13 +404,16 @@ impl App {
         // The column where the view's left border starts. The sidebar's right border is just before it.
         let border = self.side_area.right();
         match m.kind {
+            // The wheel scrolls whichever pane is under the pointer. The offset is clamped at the next draw.
+            MouseEventKind::ScrollDown if self.side_area.contains(Position { x, y }) => self.side_offset += 3,
+            MouseEventKind::ScrollUp if self.side_area.contains(Position { x, y }) => self.side_offset = self.side_offset.saturating_sub(3),
             MouseEventKind::ScrollDown => self.scroll(3),
             MouseEventKind::ScrollUp => self.scroll(-3),
             MouseEventKind::Down(MouseButton::Left) if x == border || x + 1 == border => self.dragging = true,
             MouseEventKind::Down(MouseButton::Left) if self.side_area.contains(Position { x, y }) => {
                 // The list starts one row below the sidebar's top border.
                 let row = y.checked_sub(self.side_area.y + 1).filter(|r| *r + 2 < self.side_area.height);
-                if let Some(p) = row.and_then(|r| self.places().into_iter().nth(self.list.offset() + r as usize)) {
+                if let Some(p) = row.and_then(|r| self.places().into_iter().nth(self.side_offset + r as usize)) {
                     self.goto(p.start);
                 }
             }
@@ -652,23 +659,33 @@ impl App {
         let places = self.places();
         let current = self.current_place(&places);
 
-        // Region list.
-        let items: Vec<Line> = places
-            .iter()
-            .map(|p| {
-                let r = &self.regions[p.region];
-                match &p.section {
-                    Some(name) => Line::from(vec![format!("{:012x}   └ ", p.start).dark_gray(), name.clone().green()]),
-                    None => {
-                        let line = Line::from(vec![format!("{:012x} ", r.start).dark_gray(), format!("{} ", r.perms).into(), r.name().to_string().into()]);
-                        if r.perms.starts_with('r') { line } else { line.dark_gray() }
-                    }
+        // Region list. It keeps its own scroll position, and follows the view only when the current entry changes.
+        let height = side.height.saturating_sub(2) as usize;
+        if current != self.side_current {
+            if let Some(c) = current {
+                if c < self.side_offset {
+                    self.side_offset = c;
+                } else if c >= self.side_offset + height {
+                    self.side_offset = c + 1 - height;
                 }
-            })
-            .collect();
-        self.list.select(current);
-        let list = List::new(items).block(Block::bordered().title(" Regions ")).highlight_style(Style::new().reversed());
-        f.render_stateful_widget(list, side, &mut self.list);
+            }
+            self.side_current = current;
+        }
+        self.side_offset = self.side_offset.min(places.len().saturating_sub(height));
+        let items = places.iter().enumerate().skip(self.side_offset).map(|(i, p)| {
+            let r = &self.regions[p.region];
+            let line = match &p.section {
+                Some(name) => Line::from(vec![format!("{:012x}   └ ", p.start).dark_gray(), name.clone().green()]),
+                None => {
+                    let line = Line::from(vec![format!("{:012x} ", r.start).dark_gray(), format!("{} ", r.perms).into(), r.name().to_string().into()]);
+                    if r.perms.starts_with('r') { line } else { line.dark_gray() }
+                }
+            };
+            // Item style fills the whole row, like List's highlight did.
+            let item = ListItem::new(line);
+            if Some(i) == current { item.style(Style::new().reversed()) } else { item }
+        });
+        f.render_widget(List::new(items).block(Block::bordered().title(" Regions ")), side);
 
         // Hex view.
         let region = current.map(|i| &self.regions[places[i].region]);

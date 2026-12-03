@@ -89,7 +89,7 @@ The controls follow vim. Most motions take a count, for example `10j` or `3l`. A
 
 ### Mouse
 
-- The wheel scrolls the memory view (3 rows or instructions).
+- The wheel scrolls the pane under the pointer. Over the memory view it moves 3 rows or instructions. Over the sidebar it moves the region list, and the view stays put. The list scrolls back to show the current entry when you move to another region or section.
 - A click on a region or section in the sidebar goes there.
 - Dragging the border between the sidebar and the memory view resizes the sidebar. Drag it to the left edge to hide the sidebar.
 
