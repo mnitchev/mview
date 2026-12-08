@@ -21,9 +21,9 @@ maps are available and how they are read see
 mview runs on Linux only. Download a static binary (amd64 or arm64) from the [releases page](https://github.com/mnitchev/memvis/releases):
 
 ```shell
-curl -LO https://github.com/mnitchev/memvis/releases/download/v0.5.0/mview-v0.5.0-linux-amd64
-chmod +x mview-v0.5.0-linux-amd64
-sudo mv mview-v0.5.0-linux-amd64 /usr/local/bin/mview
+curl -LO https://github.com/mnitchev/memvis/releases/download/v0.5.1/mview-v0.5.1-linux-amd64
+chmod +x mview-v0.5.1-linux-amd64
+sudo mv mview-v0.5.1-linux-amd64 /usr/local/bin/mview
 ```
 
 Or build it with [Rust](https://rustup.rs):
@@ -68,6 +68,7 @@ Options:
 - The memory view refreshes 10 times a second. The maps and the registers (SP and PC) refresh once a second.
 - **Follow mode** (`f`, or `--follow` at startup): a hex window follows the SP and an asm window the PC. When the register leaves the screen, the window centers on it. While the register stays on screen the window does not move, so a tight loop does not shake it. Scrolling away while following snaps back at the next refresh (once a second). Press `f` again to browse freely. The window title shows `follow sp` or `follow pc`. Each window has its own setting, and a split copies it.
 - **Threads**: SP and PC belong to one thread, the main thread at startup. In a multithreaded process the main thread often just waits (for example in `pthread_join`), so its registers do not move. Press `t` / `T` to switch to the next / previous thread. The status bar shows the selected thread id and its position, for example `tid 4243 2/5`. If the selected thread exits, mview goes back to the main thread.
+- **Process exit**: at each refresh, mview copies every readable region (256 MB at most). When the process exits or is killed, the status bar shows `EXITED`. The regions, threads, registers and memory from the last refresh stay on screen, so you can continue to explore them. Regions past the 256 MB limit show as `··`.
 
 ## Controls
 

@@ -27,6 +27,9 @@ use ratatui::{DefaultTerminal, Frame};
 const FLASH: Duration = Duration::from_secs(1);
 /// How often the memory maps and stack pointer are re-read.
 const REFRESH: Duration = Duration::from_secs(1);
+/// Most bytes copied at each refresh, so the memory stays viewable after the process exits.
+// ponytail: regions past this budget are lost on exit. Raise it, or snapshot only viewed pages, if that bites.
+const SNAPSHOT_MAX: u64 = 256 << 20;
 
 #[derive(Parser)]
 #[command(version, about = "Linux process memory visualizer")]
@@ -253,6 +256,10 @@ struct App {
     pc: Option<u64>,
     /// True while we hold the target stopped with SIGSTOP.
     paused: bool,
+    /// Copy of each region's bytes from the last refresh, index for index with `regions`.
+    snapshot: Vec<Vec<u8>>,
+    /// The process is gone. Regions, threads and memory stay as the last refresh saw them.
+    exited: bool,
     dis: Disasm,
     /// The focused window's state. Code reads and writes the current window through this field.
     pane: Pane,
@@ -312,6 +319,8 @@ fn run() -> io::Result<()> {
         sp: None,
         pc: None,
         paused: false,
+        snapshot: Vec::new(),
+        exited: false,
         dis: Disasm::new(),
         pane: Pane { follow, ..Pane::default() },
         panes: vec![Pane::default()],
@@ -331,6 +340,7 @@ fn run() -> io::Result<()> {
     };
     app.load_elf();
     app.read_threads();
+    app.snapshot = proc::snapshot(&app.mem, &app.regions, SNAPSHOT_MAX);
     let start = app.args.start_address.or(app.sp).or(app.regions.first().map(|r| r.start)).unwrap_or(0);
     app.goto(start);
 
@@ -351,7 +361,7 @@ fn run() -> io::Result<()> {
 /// Never leave the target stopped, also when mview exits through a panic.
 impl Drop for App {
     fn drop(&mut self) {
-        if self.paused {
+        if self.paused && !self.exited {
             let _ = proc::set_paused(self.args.pid, false);
         }
     }
@@ -360,7 +370,7 @@ impl Drop for App {
 impl App {
     fn run(&mut self, term: &mut DefaultTerminal) -> io::Result<()> {
         loop {
-            if self.refreshed.elapsed() >= REFRESH {
+            if !self.exited && self.refreshed.elapsed() >= REFRESH {
                 self.refresh();
             }
             term.draw(|f| self.draw(f))?;
@@ -377,7 +387,13 @@ impl App {
 
     fn refresh(&mut self) {
         match proc::read_maps(self.args.pid) {
-            Ok(r) => self.regions = r,
+            // A zombie has empty maps. A reaped process has no /proc entry.
+            Ok(r) if r.is_empty() => return self.exit(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return self.exit(),
+            Ok(r) => {
+                self.regions = r;
+                self.snapshot = proc::snapshot(&self.mem, &self.regions, SNAPSHOT_MAX);
+            }
             Err(e) => self.status = format!("cannot read maps: {e}"),
         }
         self.load_elf();
@@ -388,6 +404,12 @@ impl App {
             self.follow();
         }
         self.refreshed = Instant::now();
+    }
+
+    /// Freezes the view on the last refresh. Memory then comes from the snapshot.
+    fn exit(&mut self) {
+        self.exited = true;
+        self.paused = false;
     }
 
     /// The register a window follows: the PC in the asm view, the SP in hex.
@@ -723,7 +745,11 @@ impl App {
     }
 
     fn read(&self, addr: u64, len: usize) -> Vec<Option<u8>> {
-        proc::read_window(&self.mem, &self.regions, addr, len)
+        if self.exited {
+            proc::read_snapshot(&self.snapshot, &self.regions, addr, len)
+        } else {
+            proc::read_window(&self.mem, &self.regions, addr, len)
+        }
     }
 
     /// Hex view aligns to rows. Asm view keeps the exact address, since it must start on an instruction.
@@ -937,6 +963,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.scroll(n),
             KeyCode::Char('k') | KeyCode::Up => self.scroll(-n),
             KeyCode::PageDown => self.scroll(n * page),
+            KeyCode::Char(' ') if self.exited => self.status = "process exited".into(),
             KeyCode::Char(' ') => match proc::set_paused(self.args.pid, !self.paused) {
                 Ok(()) => self.paused = !self.paused,
                 Err(e) => self.status = format!("cannot pause: {e}"),
@@ -1210,7 +1237,9 @@ impl App {
             }
             spans.push(format!(" sp {} ", hex(self.sp)).black().on_yellow());
             spans.push(format!(" pc {} ", hex(self.pc)).black().on_green());
-            if self.paused {
+            if self.exited {
+                spans.push(" EXITED: showing memory from the last refresh ".white().on_red().bold());
+            } else if self.paused {
                 spans.push(" PAUSED ".white().on_red().bold());
             }
             if !self.status.is_empty() {

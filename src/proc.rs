@@ -47,16 +47,49 @@ fn parse_maps_line(line: &str) -> Option<Region> {
 
 /// Reads `len` bytes starting at `addr`. Bytes that are unmapped or unreadable are `None`.
 pub fn read_window(mem: &File, regions: &[Region], addr: u64, len: usize) -> Vec<Option<u8>> {
+    read_with(regions, addr, len, |_, buf, at| mem.read_at(buf, at).unwrap_or(0))
+}
+
+/// Copies every readable region, up to `budget` bytes in all. A region that does not fit is left empty.
+/// Index i holds region i. Keeps the memory of a process that exits.
+pub fn snapshot(mem: &File, regions: &[Region], mut budget: u64) -> Vec<Vec<u8>> {
+    regions
+        .iter()
+        .map(|r| {
+            let size = r.end - r.start;
+            if !r.perms.starts_with('r') || size > budget {
+                return Vec::new();
+            }
+            budget -= size;
+            let mut buf = vec![0; size as usize];
+            let n = mem.read_at(&mut buf, r.start).unwrap_or(0);
+            buf.truncate(n);
+            buf
+        })
+        .collect()
+}
+
+/// `read_window` on a `snapshot` instead of live memory. Bytes the snapshot does not hold are `None`.
+pub fn read_snapshot(snap: &[Vec<u8>], regions: &[Region], addr: u64, len: usize) -> Vec<Option<u8>> {
+    read_with(regions, addr, len, |i, buf, at| {
+        let src = snap.get(i).and_then(|d| d.get((at - regions[i].start) as usize..)).unwrap_or(&[]);
+        let n = src.len().min(buf.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        n
+    })
+}
+
+/// `read_at(region index, buf, addr)` fills the start of `buf` and returns how many bytes it filled.
+fn read_with(regions: &[Region], addr: u64, len: usize, read_at: impl Fn(usize, &mut [u8], u64) -> usize) -> Vec<Option<u8>> {
     let end = addr.saturating_add(len as u64);
     let mut out = vec![None; len];
-    for r in regions.iter().filter(|r| r.start < end && r.end > addr) {
+    for (i, r) in regions.iter().enumerate().filter(|(_, r)| r.start < end && r.end > addr) {
         let (s, e) = (r.start.max(addr), r.end.min(end));
         let mut buf = vec![0; (e - s) as usize];
-        if let Ok(n) = mem.read_at(&mut buf, s) {
-            let at = (s - addr) as usize;
-            for (o, b) in out[at..at + n].iter_mut().zip(&buf) {
-                *o = Some(*b);
-            }
+        let n = read_at(i, &mut buf, s);
+        let at = (s - addr) as usize;
+        for (o, b) in out[at..at + n].iter_mut().zip(&buf) {
+            *o = Some(*b);
         }
     }
     out
@@ -283,5 +316,10 @@ mod tests {
 
         // Address 0 is never mapped.
         assert_eq!(read_window(&mem, &regions, 0, 4), vec![None; 4]);
+
+        let snap = snapshot(&mem, &regions, u64::MAX);
+        assert_eq!(read_snapshot(&snap, &regions, addr, 8), data.map(Some));
+        // A region left out of the snapshot reads as None.
+        assert_eq!(read_snapshot(&snapshot(&mem, &regions, 0), &regions, addr, 8), vec![None; 8]);
     }
 }
